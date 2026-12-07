@@ -1,0 +1,155 @@
+{
+  "_note": "initialize was captured off the wire from gemini-cli 0.66.0. It refuses session/new without a key and none was available, so session/new and session/load are built from 0.66.0's own newSession, loadSession and buildAvailableModels (no configOptions; the models ride in `models`, switched with session/set_model).",
+  "initialize": {
+    "protocolVersion": 1,
+    "authMethods": [
+      {
+        "id": "oauth-personal",
+        "name": "Log in with Google",
+        "description": "Log in with your Google account"
+      },
+      {
+        "id": "gemini-api-key",
+        "name": "Gemini API key",
+        "description": "Use an API key with Gemini Developer API",
+        "_meta": {
+          "api-key": {
+            "provider": "google"
+          }
+        }
+      },
+      {
+        "id": "vertex-ai",
+        "name": "Vertex AI",
+        "description": "Use an API key with Vertex AI GenAI API"
+      },
+      {
+        "id": "gateway",
+        "name": "AI API Gateway",
+        "description": "Use a custom AI API Gateway",
+        "_meta": {
+          "gateway": {
+            "protocol": "google",
+            "restartRequired": "false"
+          }
+        }
+      }
+    ],
+    "agentInfo": {
+      "name": "gemini-cli",
+      "title": "Gemini CLI",
+      "version": "0.66.0"
+    },
+    "agentCapabilities": {
+      "loadSession": true,
+      "promptCapabilities": {
+        "image": true,
+        "audio": true,
+        "embeddedContext": true
+      },
+      "mcpCapabilities": {
+        "http": true,
+        "sse": true
+      }
+    }
+  },
+  "session/new": {
+    "sessionId": "a1b2c3d4-0000-4000-8000-000000000000",
+    "modes": {
+      "availableModes": [
+        {
+          "id": "default",
+          "name": "Default",
+          "description": "Prompts for approval"
+        },
+        {
+          "id": "autoEdit",
+          "name": "Auto Edit",
+          "description": "Auto-approves edit tools"
+        },
+        {
+          "id": "yolo",
+          "name": "YOLO",
+          "description": "Auto-approves all tools"
+        }
+      ],
+      "currentModeId": "default"
+    },
+    "models": {
+      "availableModels": [
+        {
+          "modelId": "auto",
+          "name": "Auto",
+          "description": "Let Gemini CLI decide the best model for the task"
+        },
+        {
+          "modelId": "gemini-2.5-pro",
+          "name": "gemini-2.5-pro"
+        },
+        {
+          "modelId": "gemini-3.5-flash",
+          "name": "gemini-3.5-flash"
+        },
+        {
+          "modelId": "gemini-3.1-flash-lite",
+          "name": "gemini-3.1-flash-lite"
+        }
+      ],
+      "currentModelId": "auto"
+    }
+  },
+  "session/load": {
+    "modes": {
+      "availableModes": [
+        {
+          "id": "default",
+          "name": "Default",
+          "description": "Prompts for approval"
+        },
+        {
+          "id": "autoEdit",
+          "name": "Auto Edit",
+          "description": "Auto-approves edit tools"
+        },
+        {
+          "id": "yolo",
+          "name": "YOLO",
+          "description": "Auto-approves all tools"
+        }
+      ],
+      "currentModeId": "default"
+    },
+    "models": {
+      "availableModels": [
+        {
+          "modelId": "auto",
+          "name": "Auto",
+          "description": "Let Gemini CLI decide the best model for the task"
+        },
+        {
+          "modelId": "gemini-2.5-pro",
+          "name": "gemini-2.5-pro"
+        },
+        {
+          "modelId": "gemini-3.5-flash",
+          "name": "gemini-3.5-flash"
+        },
+        {
+          "modelId": "gemini-3.1-flash-lite",
+          "name": "gemini-3.1-flash-lite"
+        }
+      ],
+      "currentModelId": "gemini-3.5-flash"
+    }
+  },
+  "session/set_model": {},
+  "session/list": {
+    "error": {
+      "code": -32601,
+      "message": "\"Method not found\": session/list",
+      "data": {
+        "method": "session/list"
+      }
+    }
+  }
+}

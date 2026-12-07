@@ -801,6 +801,37 @@ mod tests {
         std::fs::remove_dir_all(&outside).ok();
     }
 
+    /// Node (libuv) gives every child it spawns its stdio as a named pipe and
+    /// opens the client end itself for writing. A named pipe takes the pipe
+    /// filesystem's own descriptor, not the token's default DACL: write for
+    /// SYSTEM, Administrators and the owner, read for Everyone. No SID on the
+    /// restricting list can write it, so the open fails and the spawn is
+    /// EPERM. codex-acp spawns `codex app-server` that way, so Codex cannot
+    /// start inside this sandbox, and every node or Bun agent fails each
+    /// command it runs. Ignored until the sandbox stops being a write-
+    /// restricted token around the adapter; this is the check that change has
+    /// to turn green.
+    #[test]
+    #[ignore = "a write-restricted token cannot open a named pipe's client end; Codex cannot start on Windows"]
+    fn a_child_can_open_the_pipes_it_makes() {
+        let project = scratch("pipes");
+        let probe = project.join("pipe.ps1");
+        std::fs::write(
+            &probe,
+            "$name = \"nurb-pipe-$PID\"\r\n\
+             $server = New-Object System.IO.Pipes.NamedPipeServerStream($name, 'InOut', 1, 'Byte', 'Asynchronous')\r\n\
+             $client = New-Object System.IO.Pipes.NamedPipeClientStream('.', $name, 'InOut')\r\n\
+             try { $client.Connect(2000); exit 0 } catch { exit 5 }\r\n",
+        )
+        .unwrap();
+        let script = format!(
+            "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"{}\"",
+            probe.display()
+        );
+        assert_eq!(sandboxed(&[&project], &script), 0);
+        std::fs::remove_dir_all(&project).ok();
+    }
+
     #[test]
     fn a_grant_is_found_again_and_not_repeated() {
         let root = scratch("again");

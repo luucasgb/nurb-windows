@@ -4,6 +4,8 @@
 
 pub(crate) mod events;
 pub(crate) mod mcp;
+#[cfg(test)]
+mod picker_tests;
 mod policy;
 pub(crate) mod sandbox;
 
@@ -17,7 +19,8 @@ use std::time::Duration;
 use agent_client_protocol::schema::v1::ErrorCode;
 use agent_client_protocol::schema::v1::{
     AuthenticateRequest, CancelNotification, ContentBlock, ImageContent, InitializeRequest,
-    ListSessionsRequest, LoadSessionRequest, Meta, NewSessionRequest, PromptRequest,
+    ListSessionsRequest, LoadSessionRequest, LoadSessionResponse, Meta, NewSessionRequest,
+    NewSessionResponse, PromptRequest,
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse, ResourceLink,
     SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption, SessionConfigSelectOptions,
     SessionId, SessionModeId, SessionModeState, SessionNotification, SessionUpdate,
@@ -497,7 +500,7 @@ pub async fn list_sessions(
             (
                 kind,
                 tauri::async_runtime::spawn(async move {
-                    agent_sessions(&launcher, kind, project, serve).await
+                    agent_sessions(&launcher, kind, project, serve, true).await
                 }),
             )
         })
@@ -509,14 +512,36 @@ pub async fn list_sessions(
             .await
             .unwrap_or_else(|error| Err(format!("session list task died: {error}")));
         match listed {
-            Ok((list, config, model_rows)) => {
-                configured |= !config.is_empty();
-                app.state::<PrefStore>().cache(kind.id(), config);
+            Ok(offer) => {
+                match offer.config {
+                    Ok(config) => {
+                        configured |= !config.is_empty();
+                        app.state::<PrefStore>().cache(kind.id(), config);
+                    }
+                    Err(error) => {
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "[acp:{}] no model list: {}",
+                            kind.id(),
+                            friendly(kind, error)
+                        );
+                    }
+                }
                 if kind == AgentKind::Grok {
                     app.state::<PrefStore>()
-                        .cache_model_rows(kind.id(), model_rows);
+                        .cache_model_rows(kind.id(), offer.model_rows);
                 }
-                sessions.extend(list.into_iter().map(|session| (kind, session)))
+                match offer.sessions {
+                    Ok(list) => sessions.extend(list.into_iter().map(|session| (kind, session))),
+                    Err(error) => {
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "[acp:{}] session list unavailable: {}",
+                            kind.id(),
+                            friendly(kind, error)
+                        );
+                    }
+                }
             }
             Err(error) => {
                 let _ = writeln!(
@@ -552,23 +577,28 @@ pub async fn list_sessions(
         .collect())
 }
 
+/// What one throwaway adapter answers: the rail's history and the picker's
+/// lists. They are asked of the same process but fail apart, so a history the
+/// agent cannot list never costs the user a model list it already gave.
+pub(crate) struct Offer {
+    sessions: Result<Vec<agent_client_protocol::schema::v1::SessionInfo>, agent_client_protocol::Error>,
+    /// An error only when there is no list at all; it is then the user's
+    /// answer (a signed-out agent says so).
+    config: Result<Vec<ConfigRow>, agent_client_protocol::Error>,
+    /// Grok's per-model menus; empty for every other agent.
+    model_rows: HashMap<String, Vec<ConfigRow>>,
+}
+
 /// One agent's sessions for one project, plus the lists its model picker
-/// draws. Pagination first: codex-acp can answer a cwd-filtered page as empty
-/// while `nextCursor` still points at more, so an empty page never means done,
-/// only an absent cursor does.
+/// draws. `history` false skips the listing, for a caller that only wants the
+/// picker and should not wait on a history it would throw away.
 async fn agent_sessions(
     launcher: &crate::env::Launcher,
     kind: AgentKind,
     project: PathBuf,
     serve: Option<crate::supervisor::ServeInfo>,
-) -> Result<
-    (
-        Vec<agent_client_protocol::schema::v1::SessionInfo>,
-        Vec<ConfigRow>,
-        HashMap<String, Vec<ConfigRow>>,
-    ),
-    String,
-> {
+    history: bool,
+) -> Result<Offer, String> {
     let (program, args) = launcher.adapter(kind);
     let (program, args) = sandbox::wrap(program, args, &project, &launcher.engine_root());
     let mut config = AcpAgentConfig::new(program).args(args);
@@ -586,76 +616,118 @@ async fn agent_sessions(
         .map_err(|error| friendly(kind, error))?;
     let pgid = child.id() as i32;
     drain_stderr(kind, stderr);
-    let listed = tokio::time::timeout(
-        Duration::from_secs(60),
-        Client
-            .builder()
-            .on_receive_notification(
-                async move |_: SessionNotification, _cx| Ok(()),
-                agent_client_protocol::on_receive_notification!(),
-            )
-            .connect_with(
-                ByteStreams::new(stdin, stdout),
-                move |cx: ConnectionTo<Agent>| async move {
-                    let init = cx
-                        .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                        .block_task()
-                        .await?;
-                    let entry =
-                        mcp_entry(&init.agent_capabilities.mcp_capabilities, serve.as_ref());
-                    let menus = grok_model_menus(init.meta.as_ref()).unwrap_or_default();
-                    let model_rows = grok_rows_by_model(&menus);
-                    // Only a session knows what models the agent offers, and a
-                    // part's chat has no session until its first message. This
-                    // adapter is already up and paying for its own startup, and
-                    // a session that is never prompted writes no transcript, so
-                    // asking here is what lets the very first chat of a fresh
-                    // install open with a working picker. Failure (a signed-out
-                    // Codex answers -32000) just means no picker.
-                    // This throwaway session is only asked what models the
-                    // agent offers, but it is a real session, and a session
-                    // without the tools would answer for a configuration the
-                    // user never runs in.
-                    let mut opening = NewSessionRequest::new(project.clone());
-                    if let Some(entry) = entry.clone() {
-                        opening = opening.mcp_servers(vec![entry]);
-                    }
-                    let config = cx
-                        .send_request(opening)
-                        .block_task()
-                        .await
-                        .map(|session| {
-                            picker_rows(
-                                &session.config_options.unwrap_or_default(),
-                                session.meta.as_ref(),
-                                init.meta.as_ref(),
-                            )
-                        })
-                        .unwrap_or_else(|_| grok_rows(None, init.meta.as_ref()));
-                    if init.agent_capabilities.session_capabilities.list.is_none() {
-                        return Ok((Vec::new(), config, model_rows));
-                    }
-                    let mut sessions = Vec::new();
-                    let mut cursor: Option<String> = None;
-                    for _ in 0..20 {
-                        let mut request = ListSessionsRequest::new().cwd(project.clone());
-                        request.cursor = cursor;
-                        let response = cx.send_request(request).block_task().await?;
-                        sessions.extend(response.sessions);
-                        cursor = response.next_cursor;
-                        if cursor.is_none() {
-                            break;
-                        }
-                    }
-                    Ok((sessions, config, model_rows))
-                },
-            ),
-    )
-    .await;
+    // A minute for the adapter to start and open a session, plus the
+    // listing's own bound when it is asked for. A cold start slower than that
+    // still loses the model list along with everything else.
+    let limit = OPEN_LIMIT + if history { LIST_LIMIT } else { Duration::ZERO };
+    let offered = tokio::time::timeout(limit, ask_agent(stdin, stdout, project, serve, history)).await;
     reap(pgid, child).await;
-    listed
+    offered
         .map_err(|_| "timed out listing conversations".to_string())?
         .map_err(|error| friendly(kind, error))
+}
+
+/// The conversation `agent_sessions` has with an adapter, over any pair of
+/// byte streams, so a test can hold the other end.
+async fn ask_agent<W, R>(
+    outgoing: W,
+    incoming: R,
+    project: PathBuf,
+    serve: Option<crate::supervisor::ServeInfo>,
+    history: bool,
+) -> Result<Offer, agent_client_protocol::Error>
+where
+    W: futures_lite::AsyncWrite + Send + 'static,
+    R: futures_lite::AsyncRead + Send + 'static,
+{
+    Client
+        .builder()
+        .on_receive_notification(
+            async move |_: SessionNotification, _cx| Ok(()),
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .connect_with(
+            ByteStreams::new(outgoing, incoming),
+            move |cx: ConnectionTo<Agent>| async move {
+                let init = cx
+                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                let entry = mcp_entry(&init.agent_capabilities.mcp_capabilities, serve.as_ref());
+                let menus = grok_model_menus(init.meta.as_ref()).unwrap_or_default();
+                let model_rows = grok_rows_by_model(&menus);
+                // Only a session knows what models the agent offers, and a
+                // part's chat has no session until its first message. This
+                // adapter is already up and paying for its own startup, and a
+                // session that is never prompted writes no transcript, so
+                // asking here is what lets the very first chat of a fresh
+                // install open with a working picker. It is a real session,
+                // and one without the tools would answer for a configuration
+                // the user never runs in.
+                let mut opening = NewSessionRequest::new(project.clone());
+                if let Some(entry) = entry {
+                    opening = opening.mcp_servers(vec![entry]);
+                }
+                let opened =
+                    open_session::<NewSessionResponse>(&cx, "session/new", opening, init.meta.as_ref()).await;
+                let config = match opened {
+                    Ok((_, rows)) => Ok(rows),
+                    // A refused session (a signed-out Codex answers -32000)
+                    // leaves only Grok's menus, which ride on initialize.
+                    Err(error) => {
+                        let rows = grok_rows(None, init.meta.as_ref());
+                        if rows.is_empty() {
+                            Err(error)
+                        } else {
+                            Ok(rows)
+                        }
+                    }
+                };
+                let sessions = if !history || init.agent_capabilities.session_capabilities.list.is_none() {
+                    Ok(Vec::new())
+                } else {
+                    match tokio::time::timeout(LIST_LIMIT, list_all(&cx, &project)).await {
+                        Ok(listed) => listed,
+                        Err(_) => {
+                            let mut error = agent_client_protocol::Error::internal_error();
+                            error.message = "timed out listing conversations".into();
+                            Err(error)
+                        }
+                    }
+                };
+                Ok(Offer {
+                    sessions,
+                    config,
+                    model_rows,
+                })
+            },
+        )
+        .await
+}
+
+const OPEN_LIMIT: Duration = Duration::from_secs(60);
+const LIST_LIMIT: Duration = Duration::from_secs(30);
+
+/// Every page of one folder's history. codex-acp can answer a cwd-filtered
+/// page as empty while `nextCursor` still points at more, so an empty page
+/// never means done, only an absent cursor does.
+async fn list_all(
+    cx: &ConnectionTo<Agent>,
+    project: &Path,
+) -> Result<Vec<agent_client_protocol::schema::v1::SessionInfo>, agent_client_protocol::Error> {
+    let mut sessions = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..20 {
+        let mut request = ListSessionsRequest::new().cwd(project.to_path_buf());
+        request.cursor = cursor;
+        let response = cx.send_request(request).block_task().await?;
+        sessions.extend(response.sessions);
+        cursor = response.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    Ok(sessions)
 }
 
 const COPY_LIMIT: u64 = 500 * 1024 * 1024;
@@ -1172,18 +1244,162 @@ impl JsonRpcRequest for SetSessionModelRequest {
 
 /// Prefers ACP config options. Grok advertises none, so the picker falls back
 /// to its vendor `_meta`: live selection on `x.ai/sessionConfig`, menus on
-/// initialize `modelState`.
+/// initialize `modelState`. Gemini advertises none either and lists its models
+/// only in the session's `models`, so a picker with no model row yet takes
+/// that list.
 fn picker_rows(
     options: &[SessionConfigOption],
     session_meta: Option<&Meta>,
     init_meta: Option<&Meta>,
+    models: Option<&serde_json::Value>,
 ) -> Vec<ConfigRow> {
-    let from_acp = rows(options);
-    if !from_acp.is_empty() {
-        from_acp
-    } else {
-        grok_rows(session_meta, init_meta)
+    let mut picker = rows(options);
+    if picker.is_empty() {
+        picker = grok_rows(session_meta, init_meta);
     }
+    if !picker.iter().any(|row| row.category == "model") {
+        if let Some(row) = session_models_row(models) {
+            picker.insert(0, row);
+        }
+    }
+    picker
+}
+
+/// The row id for a model list that came from the session's `models` rather
+/// than a config option. No agent uses it as an option id, and it names the
+/// method that switches the model.
+const SET_MODEL: &str = "session/set_model";
+
+/// ACP's model list from before config options, still how Gemini sends it.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionModelState {
+    #[serde(default)]
+    current_model_id: String,
+    available_models: Vec<SessionModel>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionModel {
+    model_id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+}
+
+fn session_models_row(models: Option<&serde_json::Value>) -> Option<ConfigRow> {
+    let state: SessionModelState = serde_json::from_value(models?.clone()).ok()?;
+    let options: Vec<ConfigChoice> = state
+        .available_models
+        .into_iter()
+        .filter(|model| !model.model_id.is_empty())
+        .map(|model| ConfigChoice {
+            name: if model.name.is_empty() {
+                model.model_id.clone()
+            } else {
+                model.name
+            },
+            value: model.model_id,
+            description: model.description,
+        })
+        .collect();
+    let value = options
+        .iter()
+        .find(|option| option.value == state.current_model_id)
+        .or_else(|| options.first())?
+        .value
+        .clone();
+    Some(ConfigRow {
+        id: SET_MODEL.into(),
+        category: "model".into(),
+        name: "Model".into(),
+        value,
+        options,
+    })
+}
+
+/// What session/new and session/load both answer with that the picker reads.
+trait Opened: serde::de::DeserializeOwned {
+    fn options(&self) -> &[SessionConfigOption];
+    fn meta(&self) -> Option<&Meta>;
+}
+
+impl Opened for NewSessionResponse {
+    fn options(&self) -> &[SessionConfigOption] {
+        self.config_options.as_deref().unwrap_or_default()
+    }
+
+    fn meta(&self) -> Option<&Meta> {
+        self.meta.as_ref()
+    }
+}
+
+impl Opened for LoadSessionResponse {
+    fn options(&self) -> &[SessionConfigOption] {
+        self.config_options.as_deref().unwrap_or_default()
+    }
+
+    fn meta(&self) -> Option<&Meta> {
+        self.meta.as_ref()
+    }
+}
+
+/// Opens a session (new or loaded) and reads the picker off its answer. Sent
+/// raw: the typed responses dropped `models` when ACP moved model lists into
+/// config options, and Gemini still sends its list only there.
+async fn open_session<T: Opened>(
+    cx: &ConnectionTo<Agent>,
+    method: &str,
+    request: impl Serialize,
+    init_meta: Option<&Meta>,
+) -> Result<(T, Vec<ConfigRow>), agent_client_protocol::Error> {
+    let raw = cx
+        .send_request(UntypedMessage::new(method, request)?)
+        .block_task()
+        .await?;
+    let models = raw.get("models").cloned();
+    let opened: T = agent_client_protocol::util::json_cast(raw)?;
+    let rows = picker_rows(opened.options(), opened.meta(), init_meta, models.as_ref());
+    Ok((opened, rows))
+}
+
+/// A config-option answer lists only config options, so a model list that came
+/// from the session's `models` is carried over rather than lost.
+fn after_config_answer(previous: &[ConfigRow], answered: Vec<ConfigRow>) -> Vec<ConfigRow> {
+    let mut rows = answered;
+    if !rows.iter().any(|row| row.category == "model") {
+        if let Some(model) = previous.iter().find(|row| row.id == SET_MODEL) {
+            rows.insert(0, model.clone());
+        }
+    }
+    rows
+}
+
+/// Switches a model that came from the session's `models`.
+async fn set_session_model(
+    cx: &ConnectionTo<Agent>,
+    session: &SessionId,
+    model: &str,
+) -> Result<(), agent_client_protocol::Error> {
+    cx.send_request(SetSessionModelRequest {
+        session_id: session.clone(),
+        model_id: model.to_string(),
+        meta: None,
+    })
+    .block_task()
+    .await
+    .map(|_| ())
+}
+
+fn with_value(mut rows: Vec<ConfigRow>, category: &str, value: &str) -> Vec<ConfigRow> {
+    for row in &mut rows {
+        if row.category == category {
+            row.value = value.to_string();
+        }
+    }
+    rows
 }
 
 fn grok_open_meta(kind: AgentKind, chosen: &[(String, String)]) -> Option<Meta> {
@@ -1468,7 +1684,7 @@ struct GrokSessionOption {
 }
 
 fn with_grok_choice(
-    mut rows: Vec<ConfigRow>,
+    rows: Vec<ConfigRow>,
     category: &str,
     value: &str,
     menus: &[GrokModelMenu],
@@ -1485,12 +1701,7 @@ fn with_grok_choice(
             return grok_rows_from_menus(menus, value, Some(effort));
         }
     }
-    for row in &mut rows {
-        if row.category == category {
-            row.value = value.to_string();
-        }
-    }
-    rows
+    with_value(rows, category, value)
 }
 
 async fn set_grok_choice(
@@ -1686,6 +1897,19 @@ async fn apply_choices(
             }
             continue;
         }
+        if id == SET_MODEL {
+            match set_session_model(cx, session, &value).await {
+                Ok(()) => current = with_value(current, &category, &value),
+                Err(error) => {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "[chat-config] could not set model={value}: {}",
+                        error.message
+                    );
+                }
+            }
+            continue;
+        }
         match cx
             .send_request(SetSessionConfigOptionRequest::new(
                 session.clone(),
@@ -1697,7 +1921,7 @@ async fn apply_choices(
         {
             // Setting the model rebuilds the effort list, so each answer
             // replaces the whole set rather than patching one row.
-            Ok(response) => current = rows(&response.config_options),
+            Ok(response) => current = after_config_answer(&current, rows(&response.config_options)),
             Err(error) => {
                 let _ = writeln!(
                     std::io::stderr(),
@@ -1754,12 +1978,12 @@ pub async fn probe_chat_config(
     }
     let launcher = app.state::<crate::env::Launcher>().inner().clone();
     let serve = serve_entry(&app, false).await;
-    let (_, config, model_rows) =
-        agent_sessions(&launcher, kind, PathBuf::from(path), serve).await?;
+    let offer = agent_sessions(&launcher, kind, PathBuf::from(path), serve, false).await?;
+    let config = offer.config.map_err(|error| friendly(kind, error))?;
     let prefs = app.state::<PrefStore>();
     prefs.cache(kind.id(), config);
     if kind == AgentKind::Grok {
-        prefs.cache_model_rows(kind.id(), model_rows);
+        prefs.cache_model_rows(kind.id(), offer.model_rows);
     }
     Ok(prefs.rows(kind.id()))
 }
@@ -1820,6 +2044,11 @@ pub async fn set_chat_config(
         set_grok_choice(&conn, &session, &category, &value, &current, &menus)
             .await
             .map_err(|error| friendly(kind, error))?
+    } else if config_id == SET_MODEL {
+        set_session_model(&conn, &session, &value)
+            .await
+            .map_err(|error| friendly(kind, error))?;
+        with_value(current, &category, &value)
     } else {
         let response = conn
             .send_request(SetSessionConfigOptionRequest::new(
@@ -1830,7 +2059,7 @@ pub async fn set_chat_config(
             .block_task()
             .await
             .map_err(|error| friendly(kind, error))?;
-        rows(&response.config_options)
+        after_config_answer(&current, rows(&response.config_options))
     };
     app.state::<PrefStore>().cache(kind.id(), updated.clone());
     let sessions = app.state::<Chats>();
@@ -2068,19 +2297,15 @@ async fn run_chat(
                                 if let Some(meta) = open_meta.clone() {
                                     request = request.meta(meta);
                                 }
-                                let loaded = cx.send_request(request).block_task().await;
+                                let loaded = open_session::<LoadSessionResponse>(
+                                    &cx,
+                                    "session/load",
+                                    request,
+                                    init.meta.as_ref(),
+                                )
+                                .await;
                                 load_replaying.store(false, Ordering::Relaxed);
-                                loaded.map(|loaded| {
-                                    (
-                                        requested,
-                                        picker_rows(
-                                            &loaded.config_options.unwrap_or_default(),
-                                            loaded.meta.as_ref(),
-                                            init.meta.as_ref(),
-                                        ),
-                                        loaded.modes,
-                                    )
-                                })
+                                loaded.map(|(loaded, rows)| (requested, rows, loaded.modes))
                             } else {
                                 Err(agent_client_protocol::Error::method_not_found())
                             };
@@ -2116,7 +2341,13 @@ async fn run_chat(
                         if let Some(meta) = open_meta {
                             request = request.meta(meta);
                         }
-                        let new_session = cx.send_request(request).block_task().await?;
+                        let (new_session, rows) = open_session::<NewSessionResponse>(
+                            &cx,
+                            "session/new",
+                            request,
+                            init.meta.as_ref(),
+                        )
+                        .await?;
                         set_full_access(
                             &cx,
                             &new_session.session_id,
@@ -2124,16 +2355,7 @@ async fn run_chat(
                             new_session.modes.as_ref(),
                         )
                         .await;
-                        Ok((
-                            new_session.session_id,
-                            picker_rows(
-                                &new_session.config_options.unwrap_or_default(),
-                                new_session.meta.as_ref(),
-                                init.meta.as_ref(),
-                            ),
-                            menus,
-                            chosen,
-                        ))
+                        Ok((new_session.session_id, rows, menus, chosen))
                     }
                     .await;
                     let session_id = match session {
@@ -2384,7 +2606,7 @@ mod tests {
 
     /// Grok 1.0.5's session/new, captured off the wire: no `configOptions`,
     /// effort advertised as vendor session-config category `mode`.
-    const GROK_SESSION: &str = r#"{
+    pub(super) const GROK_SESSION: &str = r#"{
       "x.ai/sessionConfig": {
         "options": [
           {"id":"grok-4.6","category":"model","label":"Grok 4.6","selected":true},
@@ -2401,7 +2623,7 @@ mod tests {
 
     /// initialize `_meta.modelState` from the same CLI: per-model effort menus,
     /// including Extra High on 4.6 only.
-    const GROK_INIT: &str = r#"{
+    pub(super) const GROK_INIT: &str = r#"{
       "modelState": {
         "currentModelId": "grok-4.6",
         "availableModels": [
@@ -2484,6 +2706,7 @@ mod tests {
             &[],
             Some(&grok_meta(GROK_SESSION)),
             Some(&grok_meta(GROK_INIT)),
+            None,
         );
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[1].category, "thought_level");
@@ -2492,7 +2715,7 @@ mod tests {
     #[test]
     fn acp_config_options_still_win_over_grok_vendor_meta() {
         let options: Vec<SessionConfigOption> = serde_json::from_str(CLAUDE).unwrap();
-        let rows = picker_rows(&options, Some(&grok_meta(GROK_SESSION)), None);
+        let rows = picker_rows(&options, Some(&grok_meta(GROK_SESSION)), None, None);
         assert_eq!(rows[0].value, "opus[1m]");
         assert_eq!(rows[1].id, "effort");
     }

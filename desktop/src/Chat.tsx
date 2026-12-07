@@ -1138,7 +1138,9 @@ function Chat({
       })
       .catch((error) => {
         if (stale) return;
-        setFocusError(String(error));
+        // The sign-in marker is for code; the badge beside the agent already
+        // says what to do about it.
+        setFocusError(String(error).replace(/^auth_required:\s*/, ""));
         setFocusState("error");
       });
     return () => {
