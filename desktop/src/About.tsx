@@ -93,7 +93,6 @@ export default function About({
   return (
     <>
       <section className="flex flex-col gap-4.5 px-7 pt-5.5 pb-7">
-        {/* The inlined lockup, so the wordmark takes the ink colour in dark mode. */}
         <Lockup size="about" />
         <div className="font-mono text-[11px] leading-4 tracking-[0.02em] text-muted uppercase">
           {versionLine}
@@ -153,7 +152,7 @@ export default function About({
               JetBrains Mono font (SIL OFL 1.1), each with its own licence file. Fetched at first launch
               rather than shipped: Node.js (MIT), the Codex chat adapter and the Gemini CLI under their
               publishers' own terms, a standalone CPython (PSF), and the CAD engine's dependencies, including
-              trimesh (MIT), websockets (BSD-3-Clause) and numpy (BSD-3-Clause).
+              trimesh (MIT), manifold3d (Apache-2.0), websockets (BSD-3-Clause) and numpy (BSD-3-Clause).
             </p>
           </License>
         </div>

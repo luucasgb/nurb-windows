@@ -109,7 +109,8 @@ fn project() -> PathBuf {
 /// What the rail's probe gets from this adapter.
 async fn offer(fixture: &str) -> (Offer, Asked) {
     let (outgoing, incoming, asked) = stand_in(fixture);
-    let offer = ask_agent(outgoing, incoming, project(), None, true).await.unwrap();
+    let kind = if fixture.starts_with("gemini") { AgentKind::Gemini } else { AgentKind::Codex };
+    let offer = ask_agent(kind, outgoing, incoming, project(), None, true).await.unwrap();
     (offer, asked)
 }
 
