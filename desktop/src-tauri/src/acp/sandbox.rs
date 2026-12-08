@@ -22,6 +22,34 @@ mod windows;
 #[cfg(windows)]
 pub(crate) use windows::{exec_from_args, wrap};
 
+use crate::agents::AgentKind;
+
+/// Whether the agent runs under the OS sandbox. Everything does except Vibe
+/// on Windows: Python 3.12.4+ gives each folder Vibe makes with mode 0o700 a
+/// protected owner-only ACL, which no write-restricted token can pass, so
+/// Vibe locks itself out of its own state. Out of the sandbox, its requests
+/// are no longer answered yes for it (see `policy::answer`).
+pub(crate) fn confines(kind: AgentKind) -> bool {
+    !(cfg!(windows) && kind == AgentKind::Mistral)
+}
+
+/// `wrap` for one agent's process, or the helper's unrestricted mode for an
+/// agent the sandbox does not confine.
+pub(crate) fn wrap_agent(
+    kind: AgentKind,
+    program: String,
+    args: Vec<String>,
+    project: &std::path::Path,
+    engine_root: &std::path::Path,
+) -> (String, Vec<String>) {
+    #[cfg(windows)]
+    if !confines(kind) {
+        return windows::wrap_unrestricted(program, args);
+    }
+    let _ = kind;
+    wrap(program, args, project, engine_root)
+}
+
 #[cfg(not(windows))]
 use std::path::{Path, PathBuf};
 
@@ -60,10 +88,10 @@ fn profile(project: &Path, engine_root: &Path) -> String {
     }
     if let Some(home) = home() {
         // The agents' own state (`~/.claude` and the `~/.claude.json` family,
-        // `~/.codex`, `~/.gemini`, `~/.cursor`, `~/.grok`): one prefix rule per agent
+        // `~/.codex`, `~/.gemini`, `~/.cursor`, `~/.grok`, `~/.vibe`): one prefix rule per agent
         // home, so session files, config, and their temp-file variants are
         // all covered without enumerating filenames.
-        for dot in [".claude", ".codex", ".gemini", ".cursor", ".grok"] {
+        for dot in [".claude", ".codex", ".gemini", ".cursor", ".grok", ".vibe"] {
             rules.push_str(&format!(
                 "  (regex #\"^{}/\\{dot}\")\n",
                 regex_escaped(&home.display().to_string())
@@ -231,7 +259,7 @@ mod tests {
         // Agents that run commands in a terminal (Antigravity) open one through /dev/ptmx.
         assert!(sh(&profile, "python3 -c 'import os; os.openpty()'"));
         // Agent state under each agent home writes fine (created and removed).
-        for dot in [".claude", ".codex", ".gemini", ".cursor", ".grok"] {
+        for dot in [".claude", ".codex", ".gemini", ".cursor", ".grok", ".vibe"] {
             let existed = home().map(|h| h.join(dot).exists()).unwrap_or(false);
             assert!(sh(
                 &profile,

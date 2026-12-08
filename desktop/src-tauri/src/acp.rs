@@ -86,6 +86,39 @@ pub async fn authenticate(
     result
 }
 
+/// One of an agent's own ACP extension requests, on a process of its own:
+/// Vibe signs out only through `_auth/signOut`.
+pub async fn extension(app: tauri::AppHandle, kind: AgentKind, method: &str) -> Result<(), String> {
+    use tauri::Manager;
+    let launcher = app.state::<crate::env::Launcher>();
+    let (program, args) = launcher.adapter(kind);
+    let mut config = AcpAgentConfig::new(program).args(args);
+    if let Some(path) = launcher.adapter_path() {
+        config = config.env("PATH", path);
+    }
+    let (stdin, stdout, stderr, mut child) = AcpAgent::new(config).spawn_process().map_err(|e| e.to_string())?;
+    drain_stderr(kind, stderr);
+    let method = method.to_string();
+    let asked = Client.builder().connect_with(
+        ByteStreams::new(stdin, stdout),
+        move |cx: ConnectionTo<Agent>| async move {
+            cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            cx.send_request(agent_client_protocol::UntypedMessage::new(&method, serde_json::json!({}))?)
+                .block_task()
+                .await?;
+            Ok(())
+        },
+    );
+    let result = match tokio::time::timeout(Duration::from_secs(60), asked).await {
+        Ok(result) => result.map_err(|e| friendly(kind, e)),
+        Err(_) => Err(format!("{} did not answer. Try again.", kind.label())),
+    };
+    let _ = child.kill();
+    result
+}
+
 use crate::prefs::{ConfigChoice, ConfigRow, PrefStore};
 pub(crate) use events::{ChatEvent, PartWrite, PermissionChoice, Sink};
 use events::{forward, permission_choice, permission_title, wire_string};
@@ -248,7 +281,7 @@ async fn probe_tools(
     let cwd = data.join("probe").join(kind.id());
     std::fs::create_dir_all(&cwd).ok()?;
     let (program, args) = launcher.adapter(kind);
-    let (program, args) = sandbox::wrap(program, args, &cwd, &launcher.engine_root());
+    let (program, args) = sandbox::wrap_agent(kind, program, args, &cwd, &launcher.engine_root());
     let mut config = AcpAgentConfig::new(program).args(args);
     if let Some(path) = launcher.adapter_path() {
         config = config.env("PATH", path);
@@ -297,7 +330,7 @@ async fn probe_tools(
             // waits out its timeout and the chat falls back to a folder copy.
             .on_receive_request(
                 async move |request: RequestPermissionRequest, responder, _cx| {
-                    let outcome = match policy::auto_allow(&request) {
+                    let outcome = match policy::answer(kind, &request) {
                         Some(option) => RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(option)),
                         None => RequestPermissionOutcome::Cancelled,
                     };
@@ -596,7 +629,7 @@ async fn agent_sessions(
     history: bool,
 ) -> Result<Offer, String> {
     let (program, args) = launcher.adapter(kind);
-    let (program, args) = sandbox::wrap(program, args, &project, &launcher.engine_root());
+    let (program, args) = sandbox::wrap_agent(kind, program, args, &project, &launcher.engine_root());
     let mut config = AcpAgentConfig::new(program).args(args);
     if let Some(path) = launcher.adapter_path() {
         config = config.env("PATH", path);
@@ -2166,7 +2199,7 @@ async fn run_chat(
         None => project.clone(),
     };
     let (program, args) = launcher.adapter(kind);
-    let (program, args) = sandbox::wrap(program, args, &cwd, &launcher.engine_root());
+    let (program, args) = sandbox::wrap_agent(kind, program, args, &cwd, &launcher.engine_root());
     let mut config = AcpAgentConfig::new(program).args(args);
     if let Some(path) = launcher.adapter_path() {
         config = config.env("PATH", path);
@@ -2234,8 +2267,9 @@ async fn run_chat(
             async move |request: RequestPermissionRequest, responder, cx| {
                 // The app answers yes for the user; the OS sandbox the
                 // adapter runs under is the guard (see sandbox.rs). Only a
-                // request offering no allow-once option reaches a dialog.
-                if let Some(option) = policy::auto_allow(&request) {
+                // request offering no allow-once option, or one from an agent
+                // the sandbox does not confine, reaches a dialog.
+                if let Some(option) = policy::answer(kind, &request) {
                     let _ = writeln!(
                         std::io::stderr(),
                         "[acp:{}] auto-allowed: {}",
@@ -2528,7 +2562,11 @@ fn drain_stderr(kind: AgentKind, stderr: async_process::ChildStderr) {
 /// wording for both cases). Without matching the message the user gets a
 /// dead-end note and no sign-in button (#115).
 fn friendly(kind: AgentKind, error: agent_client_protocol::Error) -> String {
-    if error.code == ErrorCode::AuthRequired || error.message.contains("Failed to authenticate") {
+    // Vibe reports a stored key the server refuses as "Invalid API key".
+    if error.code == ErrorCode::AuthRequired
+        || error.message.contains("Failed to authenticate")
+        || error.message.contains("Invalid API key")
+    {
         format!(
             "auth_required: {} is not signed in on this {}",
             kind.label(),
@@ -2558,6 +2596,16 @@ mod tests {
             "Internal error: Failed to authenticate. API Error: 401 OAuth access token has been revoked.",
         );
         assert!(friendly(AgentKind::Claude, error).starts_with("auth_required:"));
+    }
+
+    /// Vibe's words for a keyring key the server refuses, off the wire.
+    #[test]
+    fn a_refused_vibe_key_reads_as_auth_required() {
+        let error = agent_client_protocol::Error::new(
+            -32603,
+            "Internal error: Invalid API key (from the keyring). Please check your API key and try again.",
+        );
+        assert!(friendly(AgentKind::Mistral, error).starts_with("auth_required:"));
     }
 
     /// What Claude actually answers session/new with, captured off the wire.

@@ -5,10 +5,10 @@
 //! Codex runs through an npm adapter the app provisions, and that adapter
 //! bundles its agent's real CLI (codex-acp carries @openai/codex). Gemini's
 //! official CLI speaks ACP itself and is provisioned beside it, so nothing has
-//! to be on the user's PATH except node/npx. Cursor, Grok and Antigravity ship CLIs that speak ACP natively, and Claude's CLI is driven directly in stream-json (see claude.rs), so the app never installs those four: it finds the binary the
+//! to be on the user's PATH except node/npx. Cursor, Grok, Antigravity and Mistral Vibe ship CLIs that speak ACP natively, and Claude's CLI is driven directly in stream-json (see claude.rs), so the app never installs those five: it finds the binary the
 //! vendor's own installer put on the machine. Signing in through the app
 //! shares credentials with any terminal install either way, because every
-//! agent reads its own store (~/.claude, ~/.codex, Cursor's, ~/.grok, and Antigravity's Keychain entry).
+//! agent reads its own store (~/.claude, ~/.codex, Cursor's, ~/.grok, Antigravity's Keychain entry, and Vibe's keyring entry).
 
 #[cfg(not(windows))]
 use std::io::Write;
@@ -31,13 +31,17 @@ pub enum AgentKind {
     /// Google's Antigravity CLI, `agy`, which signs in with a Google account
     /// instead of the API key Gemini needs.
     Antigravity,
+    /// Mistral's Vibe CLI, whose `vibe-acp` signs in with a Mistral account
+    /// and runs on the models that account's Le Chat or Vibe plan includes.
+    Mistral,
 }
 
-pub const ALL: [AgentKind; 6] = [
+pub const ALL: [AgentKind; 7] = [
     AgentKind::Claude,
     AgentKind::Codex,
     AgentKind::Gemini,
     AgentKind::Antigravity,
+    AgentKind::Mistral,
     AgentKind::Cursor,
     AgentKind::Grok,
 ];
@@ -51,6 +55,7 @@ impl AgentKind {
             "cursor" => Ok(Self::Cursor),
             "grok" => Ok(Self::Grok),
             "antigravity" => Ok(Self::Antigravity),
+            "mistral" => Ok(Self::Mistral),
             other => Err(format!("unknown agent: {other}")),
         }
     }
@@ -63,6 +68,7 @@ impl AgentKind {
             Self::Cursor => "cursor",
             Self::Grok => "grok",
             Self::Antigravity => "antigravity",
+            Self::Mistral => "mistral",
         }
     }
 
@@ -76,6 +82,7 @@ impl AgentKind {
             Self::Cursor => "Cursor",
             Self::Grok => "Grok",
             Self::Antigravity => "Antigravity",
+            Self::Mistral => "Mistral",
         }
     }
 
@@ -88,6 +95,7 @@ impl AgentKind {
             Self::Cursor => "Cursor",
             Self::Grok => "xAI",
             Self::Antigravity => "Google",
+            Self::Mistral => "Mistral AI",
         }
     }
 
@@ -97,7 +105,7 @@ impl AgentKind {
         match self {
             Self::Codex => Some("@agentclientprotocol/codex-acp@2.12.1"),
             Self::Gemini => Some("@google/gemini-cli@0.66.0"),
-            Self::Claude | Self::Cursor | Self::Grok | Self::Antigravity => None,
+            Self::Claude | Self::Cursor | Self::Grok | Self::Antigravity | Self::Mistral => None,
         }
     }
 
@@ -107,7 +115,7 @@ impl AgentKind {
         match self {
             Self::Codex => Some("codex-acp"),
             Self::Gemini => Some("gemini"),
-            Self::Claude | Self::Cursor | Self::Grok | Self::Antigravity => None,
+            Self::Claude | Self::Cursor | Self::Grok | Self::Antigravity | Self::Mistral => None,
         }
     }
 
@@ -124,6 +132,8 @@ impl AgentKind {
             Self::Cursor => Some(("cursor-agent", &["acp"])),
             Self::Grok => Some(("grok", &["agent", "stdio"])),
             Self::Antigravity => Some(("agy", &["acp"])),
+            // Vibe installs its ACP server as a binary of its own beside `vibe`.
+            Self::Mistral => Some(("vibe-acp", &[])),
             Self::Codex | Self::Gemini => None,
         }
     }
@@ -139,6 +149,8 @@ impl AgentKind {
             Self::Cursor => &[".local/bin"],
             Self::Grok => &[".grok/bin"],
             Self::Antigravity => &[".local/bin"],
+            // uv's tool directory, where both of Vibe's installers put it.
+            Self::Mistral => &[".local/bin"],
             Self::Codex | Self::Gemini => return None,
         };
         let home = crate::platform::home()?;
@@ -154,6 +166,7 @@ impl AgentKind {
             Self::Cursor => "works with a Cursor subscription (Pro, from $20/month)",
             Self::Grok => "works with an xAI subscription (SuperGrok, from $30/month)",
             Self::Antigravity => "works with a Google account, free or with Google AI Pro for more use",
+            Self::Mistral => "works with a Mistral account (Le Chat Pro, from $14.99/month)",
         }
     }
 
@@ -172,6 +185,7 @@ impl AgentKind {
             // PowerShell, the vendors' own Windows one-liners.
             Self::Claude => Some("irm https://claude.ai/install.ps1 | iex"),
             Self::Cursor => Some("irm 'https://cursor.com/install?win32=true' | iex"),
+            Self::Mistral => Some("uv tool install --python 3.14 mistral-vibe"),
             Self::Grok | Self::Antigravity | Self::Codex | Self::Gemini => None,
         };
         #[cfg(not(windows))]
@@ -180,6 +194,7 @@ impl AgentKind {
             Self::Cursor => Some("curl https://cursor.com/install -fsSL | bash"),
             Self::Grok => Some("curl -fsSL https://x.ai/cli/install.sh | bash"),
             Self::Antigravity => Some("curl -fsSL https://antigravity.google/cli/install.sh | bash"),
+            Self::Mistral => Some("curl -LsSf https://mistral.ai/vibe/install.sh | bash"),
             Self::Codex | Self::Gemini => None,
         }
     }
@@ -249,6 +264,7 @@ pub async fn agent_statuses(app: tauri::AppHandle) -> Vec<AgentStatus> {
                     AgentKind::Cursor => cursor_auth_status(agent),
                     AgentKind::Grok => grok_auth_status(),
                     AgentKind::Antigravity => antigravity_auth_status(),
+                    AgentKind::Mistral => mistral_auth_status(),
                 }
             } else {
                 AuthCheck::default()
@@ -631,18 +647,18 @@ fn security_interactive_argument(value: &str) -> Result<String, String> {
     ))
 }
 
-/// Windows keeps the key in Credential Manager, its Keychain: a generic
-/// credential under the same service name, readable only by this user.
+/// The secret of one of this user's generic credentials in Credential
+/// Manager, or None when there is no credential of that name.
 #[cfg(windows)]
-pub(crate) fn gemini_api_key() -> Result<String, String> {
+fn generic_credential(name: &str) -> Option<Vec<u8>> {
     use crate::platform::windows::wide;
     use windows_sys::Win32::Security::Credentials::{CredFree, CredReadW, CREDENTIALW, CRED_TYPE_GENERIC};
-    let target = wide(std::ffi::OsStr::new(&gemini_service()));
+    let target = wide(std::ffi::OsStr::new(name));
     let mut credential: *mut CREDENTIALW = std::ptr::null_mut();
     if unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut credential) } == 0 {
-        return Err("Gemini API key not found".into());
+        return None;
     }
-    let bytes = unsafe {
+    Some(unsafe {
         let blob = &*credential;
         let bytes = if blob.CredentialBlob.is_null() {
             Vec::new()
@@ -651,7 +667,14 @@ pub(crate) fn gemini_api_key() -> Result<String, String> {
         };
         CredFree(credential.cast());
         bytes
-    };
+    })
+}
+
+/// Windows keeps the key in Credential Manager, its Keychain: a generic
+/// credential under the same service name, readable only by this user.
+#[cfg(windows)]
+pub(crate) fn gemini_api_key() -> Result<String, String> {
+    let bytes = generic_credential(&gemini_service()).ok_or("Gemini API key not found")?;
     let key = String::from_utf8(bytes)
         .map_err(|_| "the Gemini API key is not valid text".to_string())?
         .trim()
@@ -793,6 +816,78 @@ fn antigravity_auth_status() -> AuthCheck {
     }
 }
 
+/// Where Vibe keeps its key: the OS keyring under this service, with the
+/// key's variable name as the account. The second is an older name.
+const VIBE_KEYRING_SERVICES: [&str; 2] = ["ai.mistral.vibe", "vibe"];
+const VIBE_KEY_VARIABLE: &str = "MISTRAL_API_KEY";
+
+/// Vibe's browser sign-in stores an API key in the keyring, or in its own
+/// .env when there is none. It has no status command, and asking vibe-acp
+/// costs seconds of Python startup, so the stores are read directly.
+fn mistral_auth_status() -> AuthCheck {
+    let signed_in = |yes: bool| AuthCheck {
+        logged_in: Some(yes),
+        ..Default::default()
+    };
+    if vibe_env_has_key() || vibe_keyring_has_key() == Some(true) {
+        return signed_in(true);
+    }
+    match vibe_keyring_has_key() {
+        Some(false) => signed_in(false),
+        // A Linux keyring this cannot read: say nothing rather than "signed out".
+        _ => AuthCheck::default(),
+    }
+}
+
+fn vibe_env_has_key() -> bool {
+    let home = std::env::var_os("VIBE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| crate::platform::home().map(|home| home.join(".vibe")));
+    let Some(text) = home.and_then(|home| std::fs::read_to_string(home.join(".env")).ok()) else {
+        return false;
+    };
+    vibe_env_key(&text)
+}
+
+/// Whether a dotenv file sets the Mistral key to something.
+fn vibe_env_key(text: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.trim().trim_start_matches("export ").trim_start();
+        line.strip_prefix(VIBE_KEY_VARIABLE)
+            .and_then(|rest| rest.trim_start().strip_prefix('='))
+            .is_some_and(|value| !value.trim().trim_matches(['"', '\'']).is_empty())
+    })
+}
+
+#[cfg(windows)]
+fn vibe_keyring_has_key() -> Option<bool> {
+    // Python's keyring names the credential after the service, or after
+    // account@service when another account already holds that name.
+    Some(VIBE_KEYRING_SERVICES.iter().any(|service| {
+        [service.to_string(), format!("{VIBE_KEY_VARIABLE}@{service}")]
+            .iter()
+            .any(|target| generic_credential(target).is_some_and(|blob| !blob.is_empty()))
+    }))
+}
+
+#[cfg(target_os = "macos")]
+fn vibe_keyring_has_key() -> Option<bool> {
+    // Without -w the item is only looked up, never read, so no Keychain prompt.
+    Some(VIBE_KEYRING_SERVICES.iter().any(|service| {
+        Command::new("/usr/bin/security")
+            .args(["find-generic-password", "-a", VIBE_KEY_VARIABLE, "-s", service])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn vibe_keyring_has_key() -> Option<bool> {
+    None
+}
+
 /// Login children still running at app exit, killed by process group like
 /// every other child the app spawns.
 pub struct Logins(Mutex<Vec<i32>>);
@@ -839,6 +934,11 @@ pub async fn agent_login(
     if kind == AgentKind::Antigravity {
         return crate::acp::authenticate(app, kind, "oauth-personal", None).await;
     }
+    // Vibe's `--setup` is a terminal screen, so its ACP `authenticate` runs
+    // the same browser sign-in and answers once the key is stored.
+    if kind == AgentKind::Mistral {
+        return crate::acp::authenticate(app, kind, "browser-auth", None).await;
+    }
     let launcher = app.state::<crate::env::Launcher>();
     let (program, mut args) = launcher.adapter(kind);
     let adapter_path = launcher.adapter_path();
@@ -862,7 +962,7 @@ pub async fn agent_login(
         // Native CLIs: drop the ACP args the launcher put on, login is its
         // own subcommand.
         AgentKind::Cursor | AgentKind::Grok => args = vec!["login".into()],
-        AgentKind::Gemini | AgentKind::Antigravity => unreachable!(),
+        AgentKind::Gemini | AgentKind::Antigravity | AgentKind::Mistral => unreachable!(),
     }
     let (pgid_tx, pgid_rx) = std::sync::mpsc::channel::<i32>();
     let done = tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
@@ -922,6 +1022,9 @@ pub async fn agent_logout(app: tauri::AppHandle, agent: String) -> Result<(), St
     app.state::<crate::turns::Turns>().let_go_of(kind.id())?;
     if kind == AgentKind::Gemini {
         delete_gemini_api_key()?;
+    } else if kind == AgentKind::Mistral {
+        // Vibe has no sign-out command, only its ACP extension.
+        crate::acp::extension(app.clone(), kind, "_auth/signOut").await?;
     } else {
         let launcher = app.state::<crate::env::Launcher>().inner().clone();
         tauri::async_runtime::spawn_blocking(move || {
@@ -992,13 +1095,31 @@ fn logout_command(launcher: &crate::env::Launcher, kind: AgentKind) -> Result<Co
         },
         // agy has no sign-out command, and its stored sign-in is its own business.
         AgentKind::Antigravity => Err("nurb can't sign out of Antigravity yet.".into()),
-        AgentKind::Gemini => unreachable!(),
+        AgentKind::Gemini | AgentKind::Mistral => unreachable!(),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::AgentKind;
+
+    #[test]
+    fn a_vibe_env_file_counts_only_when_it_sets_the_key() {
+        assert!(super::vibe_env_key("MISTRAL_API_KEY=abc123\n"));
+        assert!(super::vibe_env_key("# keys\nexport MISTRAL_API_KEY = \"abc\"\n"));
+        assert!(!super::vibe_env_key("MISTRAL_API_KEY=\n"));
+        assert!(!super::vibe_env_key("MISTRAL_API_KEY=''\n"));
+        assert!(!super::vibe_env_key("OTHER_MISTRAL_API_KEY=abc\n"));
+        assert!(!super::vibe_env_key("MISTRAL_API_KEY_OLD=abc\n"));
+    }
+
+    #[test]
+    fn mistral_is_found_as_vibe_acp() {
+        assert_eq!(AgentKind::parse("mistral"), Ok(AgentKind::Mistral));
+        assert_eq!(AgentKind::Mistral.native_command(), Some(("vibe-acp", &[] as &[&str])));
+        assert!(AgentKind::Mistral.adapter().is_none());
+        assert!(AgentKind::Mistral.install_command().is_some());
+    }
 
     #[test]
     fn only_antigravity_cannot_be_signed_out_from_the_app() {

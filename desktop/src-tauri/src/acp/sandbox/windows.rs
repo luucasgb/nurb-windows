@@ -112,6 +112,22 @@ pub(crate) fn wrap(
     (helper, wrapped)
 }
 
+/// The helper invocation for an agent that cannot work under the restricted
+/// token (see `confines`): no grants and the user's own token, but still the
+/// helper's job object, so killing it ends the agent and everything it
+/// started exactly as for a sandboxed one.
+pub(crate) fn wrap_unrestricted(program: String, args: Vec<String>) -> (String, Vec<String>) {
+    let helper = std::env::current_exe()
+        .map(|exe| exe.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "nurb.exe".into());
+    let mut wrapped = vec![FLAG.to_string(), UNRESTRICTED.to_string(), "--".to_string(), program];
+    wrapped.extend(args);
+    (helper, wrapped)
+}
+
+/// The helper's flag for running a program in its job without the token.
+const UNRESTRICTED: &str = "--unrestricted";
+
 /// The temp folder sandboxed processes get as TEMP and TMP. The user's own
 /// temp folder holds every other app's files, so the agent gets one of its
 /// own inside it rather than a grant on all of it.
@@ -195,6 +211,7 @@ pub(crate) fn exec_from_args() -> Option<i32> {
 }
 
 struct Invocation {
+    unrestricted: bool,
     roots: Vec<PathBuf>,
     files: Vec<PathBuf>,
     temp: Option<PathBuf>,
@@ -207,6 +224,7 @@ impl Invocation {
         let mut roots = Vec::new();
         let mut files = Vec::new();
         let mut temp = None;
+        let mut unrestricted = false;
         let mut rest = args.iter();
         loop {
             let Some(arg) = rest.next() else {
@@ -216,12 +234,14 @@ impl Invocation {
                 Some("--write") => roots.push(PathBuf::from(rest.next().ok_or("--write needs a path")?)),
                 Some("--file") => files.push(PathBuf::from(rest.next().ok_or("--file needs a path")?)),
                 Some("--temp") => temp = Some(PathBuf::from(rest.next().ok_or("--temp needs a path")?)),
+                Some(UNRESTRICTED) => unrestricted = true,
                 Some("--") => break,
                 _ => return Err(format!("unknown argument {}", arg.to_string_lossy())),
             }
         }
         let program = rest.next().ok_or("no program after --")?.clone();
         Ok(Self {
+            unrestricted,
             roots,
             files,
             temp,
@@ -235,6 +255,16 @@ impl Invocation {
     /// granted the agent could not work, so that refuses rather than starting
     /// a child bound to fail on every write.
     fn run(&self) -> Result<u32, String> {
+        let stdio = unsafe {
+            [
+                GetStdHandle(STD_INPUT_HANDLE),
+                GetStdHandle(STD_OUTPUT_HANDLE),
+                GetStdHandle(STD_ERROR_HANDLE),
+            ]
+        };
+        if self.unrestricted {
+            return run_in_job(None, &command_line(&resolve(&self.program), &self.args), stdio);
+        }
         let sid = Sid::nurb()?;
         if let Some(temp) = &self.temp {
             std::fs::create_dir_all(temp).map_err(|e| format!("cannot create {}: {e}", temp.display()))?;
@@ -259,13 +289,6 @@ impl Invocation {
             }
         }
         let command_line = command_line(&resolve(&self.program), &self.args);
-        let stdio = unsafe {
-            [
-                GetStdHandle(STD_INPUT_HANDLE),
-                GetStdHandle(STD_OUTPUT_HANDLE),
-                GetStdHandle(STD_ERROR_HANDLE),
-            ]
-        };
         run_restricted(&sid, &command_line, stdio)
     }
 }
@@ -648,6 +671,12 @@ fn set_default_dacl(token: HANDLE, logon: &Sid) -> Result<(), String> {
 /// inside a job that dies with this process, and waits for its exit code.
 fn run_restricted(sid: &Sid, command_line: &[u16], stdio: [HANDLE; 3]) -> Result<u32, String> {
     let token = restricted_token(sid)?;
+    run_in_job(Some(token.0), command_line, stdio)
+}
+
+/// Starts the command line suspended, under `token` when there is one and
+/// the helper's own otherwise, inside a job that dies with the helper.
+fn run_in_job(token: Option<HANDLE>, command_line: &[u16], stdio: [HANDLE; 3]) -> Result<u32, String> {
     for handle in stdio {
         if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
             unsafe {
@@ -684,7 +713,8 @@ fn run_restricted(sid: &Sid, command_line: &[u16], stdio: [HANDLE; 3]) -> Result
     let mut line = command_line.to_vec();
     let ok = unsafe {
         CreateProcessAsUserW(
-            token.0,
+            // A null token starts the child as the caller, like CreateProcess.
+            token.unwrap_or(std::ptr::null_mut()),
             std::ptr::null(),
             line.as_mut_ptr(),
             std::ptr::null(),
@@ -772,6 +802,37 @@ mod tests {
         assert!(!project.join("inside.txt").exists());
         std::fs::remove_dir_all(&project).ok();
         std::fs::remove_dir_all(&outside).ok();
+    }
+
+    #[test]
+    fn the_unrestricted_mode_writes_as_the_user_and_still_parses() {
+        // Vibe's own private folders: a protected owner-only ACL, which the
+        // restricted token cannot write into and the unrestricted mode can.
+        let project = scratch("private");
+        let private = project.join("private");
+        let made = std::process::Command::new("python")
+            .args(["-c", &format!("import os; os.mkdir(r'{}', 0o700)", private.display())])
+            .status();
+        if made.is_ok_and(|status| status.success()) {
+            let script = format!("echo hi> \"{}\"", private.join("a.txt").display());
+            assert_ne!(sandboxed(&[&project], &script), 0, "the restricted token wrote into a private folder");
+            let line: Vec<u16> = OsStr::new(&format!("cmd.exe /d /s /c \"{script}\""))
+                .encode_wide()
+                .chain(Some(0))
+                .collect();
+            let stdio = unsafe {
+                [GetStdHandle(STD_INPUT_HANDLE), GetStdHandle(STD_OUTPUT_HANDLE), GetStdHandle(STD_ERROR_HANDLE)]
+            };
+            assert_eq!(run_in_job(None, &line, stdio).unwrap(), 0);
+            assert!(private.join("a.txt").is_file());
+        }
+        let args: Vec<OsString> = ["--unrestricted", "--", "vibe-acp.exe", "--x"].map(OsString::from).to_vec();
+        let invocation = Invocation::parse(&args).unwrap();
+        assert!(invocation.unrestricted && invocation.roots.is_empty());
+        assert_eq!(invocation.program, "vibe-acp.exe");
+        let (_, wrapped) = wrap_unrestricted("vibe-acp.exe".into(), vec!["--x".into()]);
+        assert_eq!(wrapped, [FLAG, "--unrestricted", "--", "vibe-acp.exe", "--x"]);
+        std::fs::remove_dir_all(&project).ok();
     }
 
     #[test]

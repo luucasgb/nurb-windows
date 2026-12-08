@@ -56,6 +56,14 @@ fn command(launcher: &crate::env::Launcher, kind: AgentKind, prompt: String) -> 
             (native()?, a)
         }
         AgentKind::Grok | AgentKind::Antigravity => (native()?, vec!["-p".into(), prompt]),
+        // `vibe`, beside the `vibe-acp` the chat runs, answers one prompt
+        // headless; one turn and no tools is all a name needs.
+        AgentKind::Mistral => {
+            let bin = kind.native_bin()?.with_file_name(crate::platform::exe("vibe"));
+            let mut a = args(&["--max-turns", "1", "--enabled-tools", "none", "-p"]);
+            a.push(prompt);
+            (bin.to_string_lossy().into_owned(), a)
+        }
     })
 }
 
@@ -79,7 +87,7 @@ pub(crate) async fn name_part(app: tauri::AppHandle, agent: String, text: String
     // A scratch folder to stand in, under the same sandbox every agent runs in.
     let cwd = std::env::temp_dir().join("nurb-naming");
     std::fs::create_dir_all(&cwd).ok()?;
-    let (program, args) = sandbox::wrap(program, args, &cwd, &launcher.engine_root());
+    let (program, args) = sandbox::wrap_agent(kind, program, args, &cwd, &launcher.engine_root());
     let mut command = tokio::process::Command::new(program);
     command
         .no_window()

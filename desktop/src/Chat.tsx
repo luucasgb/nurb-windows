@@ -77,6 +77,7 @@ export const AGENT_LABEL: Record<string, string> = {
   codex: "Codex",
   gemini: "Gemini",
   antigravity: "Antigravity",
+  mistral: "Mistral",
   cursor: "Cursor",
   grok: "Grok",
 };

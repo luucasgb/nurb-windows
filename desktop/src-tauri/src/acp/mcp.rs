@@ -40,9 +40,10 @@ pub(crate) const ENTRY: &str = "nurb_app";
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Whether the agent takes an http MCP server. Antigravity does but stopped
-/// saying so in 1.5.24, so it is taken at its word only when the word is yes.
+/// saying so in 1.5.24, and Vibe (3.1) takes one without ever saying so, so
+/// both are taken at their word only when the word is yes.
 pub(crate) fn speaks_http(kind: AgentKind, caps: &McpCapabilities) -> bool {
-    caps.http || kind == AgentKind::Antigravity
+    caps.http || matches!(kind, AgentKind::Antigravity | AgentKind::Mistral)
 }
 
 /// The MCP entry for one session, or nothing when the agent cannot speak
@@ -197,6 +198,11 @@ pub(crate) async fn keep_object(serve: &ServeInfo, project_id: &str, path: &str)
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+/// Whether `name` is one of the serve's own tools, spelled bare.
+pub(crate) fn is_tool(name: &str) -> bool {
+    tool_names().iter().any(|tool| tool == name)
 }
 
 /// The tool names the serve publishes, read at compile time so this list and
@@ -573,6 +579,7 @@ mod tests {
     fn an_agent_without_http_gets_no_server() {
         assert!(nurb_mcp_server(AgentKind::Codex, &caps(false), &serve()).is_none());
         assert!(nurb_mcp_server(AgentKind::Antigravity, &caps(false), &serve()).is_some());
+        assert!(nurb_mcp_server(AgentKind::Mistral, &caps(false), &serve()).is_some());
     }
 
     #[test]
