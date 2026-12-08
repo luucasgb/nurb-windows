@@ -12,6 +12,7 @@ use tauri::Manager;
 
 use crate::acp::sandbox;
 use crate::agents::AgentKind;
+use crate::platform::NoWindow;
 
 const ASK: &str = "Name the 3D-printable part this person wants in 2 to 4 plain words, \
 title case, no quotes. Reply with the name and nothing else.\n\nWhat they said: ";
@@ -54,7 +55,15 @@ fn command(launcher: &crate::env::Launcher, kind: AgentKind, prompt: String) -> 
             a.push(prompt);
             (native()?, a)
         }
-        AgentKind::Grok => (native()?, vec!["-p".into(), prompt]),
+        AgentKind::Grok | AgentKind::Antigravity => (native()?, vec!["-p".into(), prompt]),
+        // `vibe`, beside the `vibe-acp` the chat runs, answers one prompt
+        // headless; one turn and no tools is all a name needs.
+        AgentKind::Mistral => {
+            let bin = kind.native_bin()?.with_file_name(crate::platform::exe("vibe"));
+            let mut a = args(&["--max-turns", "1", "--enabled-tools", "none", "-p"]);
+            a.push(prompt);
+            (bin.to_string_lossy().into_owned(), a)
+        }
     })
 }
 
@@ -67,8 +76,7 @@ fn title_from(output: &str) -> Option<String> {
     (1..=6).contains(&words).then(|| title.to_string()).filter(|t| t.len() <= 60 && !t.contains('?'))
 }
 
-#[tauri::command]
-pub async fn name_part(app: tauri::AppHandle, agent: String, text: String) -> Option<String> {
+pub(crate) async fn name_part(app: tauri::AppHandle, agent: String, text: String) -> Option<String> {
     let kind = AgentKind::parse(&agent).ok()?;
     let text = text.trim();
     if text.is_empty() {
@@ -79,9 +87,10 @@ pub async fn name_part(app: tauri::AppHandle, agent: String, text: String) -> Op
     // A scratch folder to stand in, under the same sandbox every agent runs in.
     let cwd = std::env::temp_dir().join("nurb-naming");
     std::fs::create_dir_all(&cwd).ok()?;
-    let (program, args) = sandbox::wrap(program, args, &cwd, &launcher.engine_root());
+    let (program, args) = sandbox::wrap_agent(kind, program, args, &cwd, &launcher.engine_root());
     let mut command = tokio::process::Command::new(program);
     command
+        .no_window()
         .args(args)
         .env("PATH", launcher.adapter_path().unwrap_or_else(|| crate::env::user_path().into()))
         .current_dir(&cwd)

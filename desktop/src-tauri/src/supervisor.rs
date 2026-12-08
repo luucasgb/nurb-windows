@@ -4,7 +4,6 @@
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, ChildStderr, ExitStatus, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
@@ -12,6 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::crash;
+use crate::platform::OwnGroup;
 
 const DEFAULT_PORT: u16 = 7373;
 // The first request absorbs the cold OCCT import, which alone takes ~45 seconds
@@ -26,6 +26,8 @@ const HEALTH_TIMEOUT: Duration = Duration::from_millis(500);
 // probe there is far more often a loaded machine than a wedged serve, and
 // replacing it throws away whatever it was building (NURB-DESKTOP-3).
 const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
+// A serve on its way out takes 0.75s from SIGTERM to exit on an idle machine.
+const EXIT_GRACE: Duration = Duration::from_secs(3);
 /// How much of the engine's stderr a crash report carries.
 const TAIL_LINES: usize = 80;
 
@@ -128,11 +130,16 @@ impl Supervisor {
                     };
                     drop(state);
                     if let Some(child) = dead.child {
-                        let title = match exited(&child) {
-                            Some(status) => format!("The engine exited unexpectedly ({status})"),
-                            None => "The engine stopped answering".to_string(),
-                        };
-                        crash::engine_error(&title, &self.tail_text(), probe.err().as_deref());
+                        match failure(&child) {
+                            Some(title) => crash::engine_error(
+                                &title,
+                                &self.tail_text(),
+                                probe.err().as_deref(),
+                            ),
+                            None => eprintln!(
+                                "the engine was stopped from outside the app; starting another"
+                            ),
+                        }
                         kill_tree(&child);
                     }
                 }
@@ -277,7 +284,7 @@ impl Supervisor {
             .stderr(Stdio::piped())
             // Its own process group, so killing it takes the whole uv ->
             // python tree rather than orphaning the server.
-            .process_group(0);
+            .own_group();
         if let Some(home) = &self.home {
             std::fs::create_dir_all(home)
                 .map_err(|e| format!("could not create {}: {e}", home.display()))?;
@@ -443,9 +450,7 @@ fn default_home() -> PathBuf {
     }
     let config = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config")
-        });
+        .unwrap_or_else(|| crate::platform::home().unwrap_or_default().join(".config"));
     config.join("nurb")
 }
 
@@ -497,9 +502,21 @@ fn stale_orphan(info: &ServeInfo, version: &str) -> bool {
     let reported = reported
         .as_ref()
         .and_then(|health| health.get("version")?.as_str());
-    reported != Some(version) && parent_pid(info.pid) == Some(1)
+    reported != Some(version) && orphaned(info.pid)
 }
 
+#[cfg(unix)]
+fn orphaned(pid: u32) -> bool {
+    parent_pid(pid) == Some(1)
+}
+
+/// Windows never reparents: an orphan is a serve whose parent is gone.
+#[cfg(windows)]
+fn orphaned(pid: u32) -> bool {
+    crate::platform::orphaned(pid)
+}
+
+#[cfg(unix)]
 fn parent_pid(pid: u32) -> Option<u32> {
     let out = std::process::Command::new("/bin/ps")
         .args(["-o", "ppid=", "-p", &pid.to_string()])
@@ -512,20 +529,17 @@ fn parent_pid(pid: u32) -> Option<u32> {
 /// replacement needs and it goes with the process. If this somehow fails, the
 /// replacement exits at the lock and the old serve is adopted, as before.
 fn stop_serve(pid: u32) {
+    use crate::platform::{alive, kill, SIGKILL, SIGTERM};
     let pid = pid as i32;
     let gone_within = |tries: u32| {
         (0..tries).any(|_| {
             thread::sleep(Duration::from_millis(100));
-            unsafe { libc::kill(pid, 0) != 0 }
+            !alive(pid)
         })
     };
-    unsafe {
-        libc::kill(pid, libc::SIGTERM);
-    }
+    kill(pid, SIGTERM);
     if !gone_within(20) {
-        unsafe {
-            libc::kill(pid, libc::SIGKILL);
-        }
+        kill(pid, SIGKILL);
         gone_within(20);
     }
 }
@@ -593,15 +607,32 @@ fn exited(child: &ManagedChild) -> Option<ExitStatus> {
     child.state.lock().unwrap().process.try_wait().ok().flatten()
 }
 
+/// What to report for a serve of ours that failed its probe, or `None` when it
+/// exited cleanly. A serve told to stop (macOS logging out, a `kill`) closes its
+/// port first and exits under a second later, so a probe in that gap finds it
+/// running with nothing listening. It gets that second to finish exiting, and a
+/// clean exit was asked for by someone, not a failure (NURB-DESKTOP-3).
+fn failure(child: &ManagedChild) -> Option<String> {
+    let deadline = Instant::now() + EXIT_GRACE;
+    loop {
+        match exited(child) {
+            Some(status) if status.success() => return None,
+            Some(status) => return Some(format!("The engine exited unexpectedly ({status})")),
+            None if Instant::now() >= deadline => {
+                return Some("The engine stopped answering".into())
+            }
+            None => thread::sleep(Duration::from_millis(50)),
+        }
+    }
+}
+
 fn kill_tree(child: &ManagedChild) {
     let mut state = child.state.lock().unwrap();
     if state.stopped {
         return;
     }
     let pgid = state.process.id() as i32;
-    unsafe {
-        libc::killpg(pgid, libc::SIGTERM);
-    }
+    crate::platform::killpg(pgid, crate::platform::SIGTERM);
     for _ in 0..20 {
         if matches!(state.process.try_wait(), Ok(Some(_))) {
             state.stopped = true;
@@ -609,9 +640,7 @@ fn kill_tree(child: &ManagedChild) {
         }
         thread::sleep(Duration::from_millis(100));
     }
-    unsafe {
-        libc::killpg(pgid, libc::SIGKILL);
-    }
+    crate::platform::killpg(pgid, crate::platform::SIGKILL);
     let _ = state.process.wait();
     state.stopped = true;
 }
@@ -619,6 +648,9 @@ fn kill_tree(child: &ManagedChild) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::os::unix::process::CommandExt;
+    #[cfg(unix)]
     use std::process::Command;
     use std::sync::atomic::AtomicU64;
 
@@ -699,6 +731,7 @@ mod tests {
 
     /// A stand-in serve answering /health, its port returned once it is listening.
     /// `orphan` leaves it with launchd as its parent, as a crashed app does.
+    #[cfg(unix)]
     fn fake_serve(version: Option<&str>, orphan: bool, ignores_term: bool) -> (u32, u16) {
         let dir = std::env::temp_dir().join(format!(
             "nurb-fake-serve-{}-{}",
@@ -711,7 +744,7 @@ mod tests {
             dir.join("serve.py"),
             format!(
                 r#"
-import http.server, json, os, signal, sys
+import http.server, json, os, signal, socketserver, sys
 if {ignores_term}: signal.signal(signal.SIGTERM, signal.SIG_IGN)
 health = {{"ok": True, "pid": os.getpid()}}
 if {version} is not None: health["version"] = {version}
@@ -723,8 +756,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
     def log_message(self, *args): pass
-server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
-with open("port.tmp", "w") as f: f.write(str(server.server_port))
+# TCPServer, not HTTPServer: HTTPServer resolves 127.0.0.1's name on bind, and that
+# reverse lookup takes ~35s on GitHub's macOS runners.
+server = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+with open("port.tmp", "w") as f: f.write(str(server.server_address[1]))
 os.rename("port.tmp", "port")
 server.serve_forever()
 "#,
@@ -732,7 +767,8 @@ server.serve_forever()
             ),
         )
         .unwrap();
-        let line = "python3 serve.py >/dev/null 2>&1 </dev/null";
+        // Its output is kept beside it, so a stand-in that never listens says why.
+        let line = "python3 serve.py >serve.log 2>&1 </dev/null";
         if orphan {
             let status = Command::new("sh")
                 .args(["-c", &format!("{line} &")])
@@ -754,7 +790,11 @@ server.serve_forever()
             if let Ok(text) = std::fs::read_to_string(dir.join("port")) {
                 break text.parse().unwrap();
             }
-            assert!(Instant::now() < deadline, "the fake serve never listened");
+            assert!(
+                Instant::now() < deadline,
+                "the fake serve never listened (orphan: {orphan}); it said: {:?}",
+                std::fs::read_to_string(dir.join("serve.log")).unwrap_or_default()
+            );
             thread::sleep(Duration::from_millis(25));
         };
         let pid = health_pid(port, HEALTH_TIMEOUT).unwrap();
@@ -771,6 +811,7 @@ server.serve_forever()
         }
     }
 
+    #[cfg(unix)]
     fn running(pid: u32) -> bool {
         unsafe { libc::kill(pid as i32, 0) == 0 }
     }
@@ -778,6 +819,7 @@ server.serve_forever()
     // Only a leftover from a dead app on the wrong version is replaced. A serve
     // with a living parent belongs to someone: a terminal, or another build of
     // the app sharing this home.
+    #[cfg(unix)]
     #[test]
     fn only_an_orphan_on_another_version_is_stale() {
         let serves = [
@@ -806,6 +848,7 @@ server.serve_forever()
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn stopping_a_serve_outlasts_one_that_ignores_sigterm() {
         let (polite, _) = fake_serve(None, true, false);
@@ -817,6 +860,7 @@ server.serve_forever()
         assert!(!running(stubborn));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_failed_probe_says_how_it_failed() {
         // A port that accepts and never answers: the probe times out, and says so
@@ -854,6 +898,7 @@ server.serve_forever()
         stop_serve(other);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_slow_answer_from_our_own_serve_does_not_get_it_killed() {
         // A health server that takes a second to answer, longer than one probe
@@ -904,6 +949,42 @@ server.serve_forever()
         let _ = std::fs::remove_dir_all(home);
     }
 
+    #[cfg(unix)]
+    fn managed(script: &str) -> Arc<ManagedChild> {
+        let process = Command::new("sh")
+            .args(["-c", script])
+            .stdin(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        Arc::new(ManagedChild {
+            state: Mutex::new(ChildState {
+                process,
+                stopped: false,
+            }),
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_serve_caught_shutting_down_is_reported_by_how_it_ended() {
+        // A serve told to stop closes its port first and exits a moment later, so
+        // a probe in between finds it running with nothing listening
+        // (NURB-DESKTOP-3). A clean exit was asked for by someone, not a failure.
+        assert_eq!(failure(&managed("sleep 0.5; exit 0")), None);
+        assert_eq!(
+            failure(&managed("sleep 0.5; exit 3")).as_deref(),
+            Some("The engine exited unexpectedly (exit status: 3)")
+        );
+        let wedged = managed("sleep 60");
+        assert_eq!(
+            failure(&wedged).as_deref(),
+            Some("The engine stopped answering")
+        );
+        kill_tree(&wedged);
+    }
+
+    #[cfg(unix)]
     #[test]
     fn shutdown_kills_a_serve_that_is_still_starting() {
         let process = Command::new("sh")

@@ -1,9 +1,11 @@
 //! The chat column's ACP client: one agent adapter process per chat session
 //! (Claude Code or Codex, see agents.rs), spoken to over stdio JSON-RPC,
-//! streaming updates to the webview through a Tauri ipc channel.
+//! streaming updates to the turn runner (turns.rs).
 
 pub(crate) mod events;
 pub(crate) mod mcp;
+#[cfg(test)]
+mod picker_tests;
 mod policy;
 pub(crate) mod sandbox;
 
@@ -17,7 +19,8 @@ use std::time::Duration;
 use agent_client_protocol::schema::v1::ErrorCode;
 use agent_client_protocol::schema::v1::{
     AuthenticateRequest, CancelNotification, ContentBlock, ImageContent, InitializeRequest,
-    ListSessionsRequest, LoadSessionRequest, Meta, NewSessionRequest, PromptRequest,
+    ListSessionsRequest, LoadSessionRequest, LoadSessionResponse, Meta, NewSessionRequest,
+    NewSessionResponse, PromptRequest,
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse, ResourceLink,
     SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption, SessionConfigSelectOptions,
     SessionId, SessionModeId, SessionModeState, SessionNotification, SessionUpdate,
@@ -29,7 +32,6 @@ use agent_client_protocol::{
     JsonRpcRequest, UntypedMessage,
 };
 use serde::{Deserialize, Serialize};
-use tauri::ipc::Channel;
 use tokio::sync::oneshot;
 
 use crate::agents::AgentKind;
@@ -84,16 +86,46 @@ pub async fn authenticate(
     result
 }
 
+/// One of an agent's own ACP extension requests, on a process of its own:
+/// Vibe signs out only through `_auth/signOut`.
+pub async fn extension(app: tauri::AppHandle, kind: AgentKind, method: &str) -> Result<(), String> {
+    use tauri::Manager;
+    let launcher = app.state::<crate::env::Launcher>();
+    let (program, args) = launcher.adapter(kind);
+    let mut config = AcpAgentConfig::new(program).args(args);
+    if let Some(path) = launcher.adapter_path() {
+        config = config.env("PATH", path);
+    }
+    let (stdin, stdout, stderr, mut child) = AcpAgent::new(config).spawn_process().map_err(|e| e.to_string())?;
+    drain_stderr(kind, stderr);
+    let method = method.to_string();
+    let asked = Client.builder().connect_with(
+        ByteStreams::new(stdin, stdout),
+        move |cx: ConnectionTo<Agent>| async move {
+            cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            cx.send_request(agent_client_protocol::UntypedMessage::new(&method, serde_json::json!({}))?)
+                .block_task()
+                .await?;
+            Ok(())
+        },
+    );
+    let result = match tokio::time::timeout(Duration::from_secs(60), asked).await {
+        Ok(result) => result.map_err(|e| friendly(kind, e)),
+        Err(_) => Err(format!("{} did not answer. Try again.", kind.label())),
+    };
+    let _ = child.kill();
+    result
+}
+
 use crate::prefs::{ConfigChoice, ConfigRow, PrefStore};
-pub(crate) use events::{ChatEvent, PartWrite};
+pub(crate) use events::{ChatEvent, PartWrite, PermissionChoice, Sink};
 use events::{forward, permission_choice, permission_title, wire_string};
 
-/// The whole-project conversation rides the per-part session plumbing under a
-/// name no part file can have. The twin constant lives in desktop/src/Chat.tsx.
+/// A project has one conversation. It is filed under a name no part can have,
+/// beside the per-part ones older versions kept.
 pub(crate) const PROJECT_CHAT: &str = "//project";
-/// A part the person is starting inside a folder, before it has a name.
-pub(crate) const NEW_PART: &str = "//new";
-pub(crate) const NEW_PART_CONTEXT: &str = " The user is starting a new part in this project and is about to describe it. Make it as a new part alongside the others, and reuse the project's shared settings where they fit.";
 
 /// Every agent plans a new design in silence for minutes, so the first words of
 /// the turn are the only sign of life the person gets before the first build.
@@ -130,10 +162,11 @@ async fn serve_entry(
 /// The nurb MCP server for one session, or nothing when the serve is not up
 /// or the agent cannot reach it.
 fn mcp_entry(
+    kind: AgentKind,
     caps: &agent_client_protocol::schema::v1::McpCapabilities,
     serve: Option<&crate::supervisor::ServeInfo>,
 ) -> Option<agent_client_protocol::schema::v1::McpServer> {
-    mcp::nurb_mcp_server(caps, serve?)
+    mcp::nurb_mcp_server(kind, caps, serve?)
 }
 
 /// The folder fallback's bookkeeping: where the agent is working, where the
@@ -148,7 +181,7 @@ struct Capture {
 }
 
 /// Hand back every named part whose source has moved since the snapshot.
-async fn capture_parts(capture: Capture, names: Vec<String>, channel: Channel<ChatEvent>) {
+async fn capture_parts(capture: Capture, names: Vec<String>, channel: Sink) {
     for name in names {
         let path = capture.root.join("parts").join(format!("{name}.py"));
         let Ok(source) = std::fs::read_to_string(&path) else {
@@ -169,17 +202,13 @@ async fn capture_parts(capture: Capture, names: Vec<String>, channel: Channel<Ch
             Ok(changed) => {
                 capture.parts.lock().unwrap().insert(name.clone(), source);
                 if changed {
-                    let event = ChatEvent::PartWritten {
+                    channel.send(ChatEvent::PartWritten {
                         part_write: PartWrite { project_id: capture.project_id.clone(), part_name: name },
-                    };
-                    events::mirror(&event);
-                    let _ = channel.send(event);
+                    });
                 }
             }
             Err(sentence) => {
-                let note = ChatEvent::Note { text: sentence };
-                events::mirror(&note);
-                let _ = channel.send(note);
+                channel.send(ChatEvent::Note { text: sentence });
             }
         }
     }
@@ -194,7 +223,7 @@ async fn working_folder(
     project: &Path,
     data: &Path,
     serve: Option<&crate::supervisor::ServeInfo>,
-    channel: &Channel<ChatEvent>,
+    channel: &Sink,
 ) -> Result<Option<Capture>, String> {
     // The native driver passes the tools on its own command line, and without
     // a serve there is nothing to check or to hand parts back to.
@@ -205,7 +234,6 @@ async fn working_folder(
     let verdict = match mcp::read_verdict(data, &key) {
         Some(verdict) => Some(verdict),
         None => {
-            note(channel, format!("Checking that {} can reach the nurb tools…", kind.label()));
             let asked = probe_tools(launcher, kind, data, serve).await;
             if let Some(verdict) = &asked {
                 mcp::write_verdict(data, &key, verdict);
@@ -236,10 +264,8 @@ async fn working_folder(
     }))
 }
 
-fn note(channel: &Channel<ChatEvent>, text: String) {
-    let note = ChatEvent::Note { text };
-    events::mirror(&note);
-    let _ = channel.send(note);
+fn note(channel: &Sink, text: String) {
+    channel.send(ChatEvent::Note { text });
 }
 
 /// One throwaway session whose only question is whether the MCP entry landed.
@@ -255,7 +281,7 @@ async fn probe_tools(
     let cwd = data.join("probe").join(kind.id());
     std::fs::create_dir_all(&cwd).ok()?;
     let (program, args) = launcher.adapter(kind);
-    let (program, args) = sandbox::wrap(program, args, &cwd, &launcher.engine_root());
+    let (program, args) = sandbox::wrap_agent(kind, program, args, &cwd, &launcher.engine_root());
     let mut config = AcpAgentConfig::new(program).args(args);
     if let Some(path) = launcher.adapter_path() {
         config = config.env("PATH", path);
@@ -290,7 +316,7 @@ async fn probe_tools(
                             }
                         }
                         SessionUpdate::ToolCall(call) => {
-                            if mcp::nurb_tool(&call.title).is_some() {
+                            if mcp::probe_call(&call.title) {
                                 saw_call.store(true, Ordering::Relaxed);
                             }
                         }
@@ -300,6 +326,18 @@ async fn probe_tools(
                 },
                 agent_client_protocol::on_receive_notification!(),
             )
+            // Antigravity asks before every MCP call. Unanswered, the probe
+            // waits out its timeout and the chat falls back to a folder copy.
+            .on_receive_request(
+                async move |request: RequestPermissionRequest, responder, _cx| {
+                    let outcome = match policy::answer(kind, &request) {
+                        Some(option) => RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(option)),
+                        None => RequestPermissionOutcome::Cancelled,
+                    };
+                    responder.respond(RequestPermissionResponse::new(outcome))
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
             .connect_with(
                 ByteStreams::new(stdin, stdout),
                 move |cx: ConnectionTo<Agent>| async move {
@@ -308,8 +346,8 @@ async fn probe_tools(
                         .block_task()
                         .await?;
                     let caps = &init.agent_capabilities.mcp_capabilities;
-                    *chosen.lock().unwrap() = if caps.http { "http" } else { "none" }.to_string();
-                    let entry = mcp::nurb_mcp_server(caps, &serve);
+                    *chosen.lock().unwrap() = if mcp::speaks_http(kind, caps) { "http" } else { "none" }.to_string();
+                    let entry = mcp::nurb_mcp_server(kind, caps, &serve);
                     let mut opening = NewSessionRequest::new(cwd);
                     if let Some(entry) = entry {
                         opening = opening.mcp_servers(vec![entry]);
@@ -357,7 +395,7 @@ struct ChatSession {
     project: PathBuf,
     agent: AgentKind,
     pending: Pending,
-    channel: Channel<ChatEvent>,
+    channel: Sink,
     /// The model and effort this session is actually running on, as the agent
     /// last reported them.
     config: Mutex<Vec<ConfigRow>>,
@@ -387,42 +425,58 @@ impl Chats {
     pub fn shutdown(&self) {
         let sessions = std::mem::take(&mut *self.sessions.lock().unwrap());
         for session in sessions.values() {
-            unsafe {
-                libc::killpg(session.pgid, libc::SIGTERM);
-            }
+            crate::platform::killpg(session.pgid, crate::platform::SIGTERM);
+        }
+    }
+
+    /// Ends every live chat with one agent, the way a crashed adapter ends one:
+    /// the column hears why and starts a fresh session on its next message.
+    /// For a sign-out or a new key, which a running adapter never notices.
+    pub fn end_agent(&self, kind: AgentKind, why: &str) {
+        let ended: Vec<ChatSession> = {
+            let mut sessions = self.sessions.lock().unwrap();
+            let ids: Vec<String> = sessions
+                .iter()
+                .filter(|(_, chat)| chat.agent == kind)
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.into_iter().filter_map(|id| sessions.remove(&id)).collect()
+        };
+        for chat in ended {
+            let error = ChatEvent::SessionError {
+                message: why.to_string(),
+            };
+            events::mirror(&error);
+            let _ = chat.channel.send(error);
+            // Dropping the entry drops its close sender, which ends the
+            // connection and takes the adapter's process group with it.
         }
     }
 }
 
-#[tauri::command]
-pub async fn start_chat(
+/// One agent process for one project's conversation. Returns its session id.
+pub(crate) async fn start(
     app: tauri::AppHandle,
-    path: String,
-    agent: String,
-    part: Option<String>,
-    on_event: Channel<ChatEvent>,
+    project: PathBuf,
+    kind: AgentKind,
+    sink: Sink,
     resume: Option<String>,
 ) -> Result<String, String> {
-    let kind = AgentKind::parse(&agent)?;
-    let project = PathBuf::from(&path);
-    if !project.is_dir() {
-        return Err(format!("project folder missing: {}", project.display()));
-    }
     // Claude runs as a driver, not an adapter: its own CLI, spoken to in
     // stream-json (see claude.rs).
     if kind == AgentKind::Claude {
-        return crate::claude::start(app, project, part, on_event, resume).await;
+        return crate::claude::start(app, project, sink, resume).await;
     }
     let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
     let (ready_tx, ready_rx) = oneshot::channel();
     let (close_tx, close_rx) = oneshot::channel();
     tauri::async_runtime::spawn(run_chat(
-        app.clone(),
-        project.clone(),
+        app,
+        project,
         kind,
         resume,
-        on_event.clone(),
-        pending.clone(),
+        sink,
+        pending,
         ready_tx,
         close_tx,
         close_rx,
@@ -475,7 +529,7 @@ pub async fn list_sessions(
             (
                 kind,
                 tauri::async_runtime::spawn(async move {
-                    agent_sessions(&launcher, kind, project, serve).await
+                    agent_sessions(&launcher, kind, project, serve, true).await
                 }),
             )
         })
@@ -487,14 +541,36 @@ pub async fn list_sessions(
             .await
             .unwrap_or_else(|error| Err(format!("session list task died: {error}")));
         match listed {
-            Ok((list, config, model_rows)) => {
-                configured |= !config.is_empty();
-                app.state::<PrefStore>().cache(kind.id(), config);
+            Ok(offer) => {
+                match offer.config {
+                    Ok(config) => {
+                        configured |= !config.is_empty();
+                        app.state::<PrefStore>().cache(kind.id(), config);
+                    }
+                    Err(error) => {
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "[acp:{}] no model list: {}",
+                            kind.id(),
+                            friendly(kind, error)
+                        );
+                    }
+                }
                 if kind == AgentKind::Grok {
                     app.state::<PrefStore>()
-                        .cache_model_rows(kind.id(), model_rows);
+                        .cache_model_rows(kind.id(), offer.model_rows);
                 }
-                sessions.extend(list.into_iter().map(|session| (kind, session)))
+                match offer.sessions {
+                    Ok(list) => sessions.extend(list.into_iter().map(|session| (kind, session))),
+                    Err(error) => {
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "[acp:{}] session list unavailable: {}",
+                            kind.id(),
+                            friendly(kind, error)
+                        );
+                    }
+                }
             }
             Err(error) => {
                 let _ = writeln!(
@@ -530,25 +606,30 @@ pub async fn list_sessions(
         .collect())
 }
 
+/// What one throwaway adapter answers: the rail's history and the picker's
+/// lists. They are asked of the same process but fail apart, so a history the
+/// agent cannot list never costs the user a model list it already gave.
+pub(crate) struct Offer {
+    sessions: Result<Vec<agent_client_protocol::schema::v1::SessionInfo>, agent_client_protocol::Error>,
+    /// An error only when there is no list at all; it is then the user's
+    /// answer (a signed-out agent says so).
+    config: Result<Vec<ConfigRow>, agent_client_protocol::Error>,
+    /// Grok's per-model menus; empty for every other agent.
+    model_rows: HashMap<String, Vec<ConfigRow>>,
+}
+
 /// One agent's sessions for one project, plus the lists its model picker
-/// draws. Pagination first: codex-acp can answer a cwd-filtered page as empty
-/// while `nextCursor` still points at more, so an empty page never means done,
-/// only an absent cursor does.
+/// draws. `history` false skips the listing, for a caller that only wants the
+/// picker and should not wait on a history it would throw away.
 async fn agent_sessions(
     launcher: &crate::env::Launcher,
     kind: AgentKind,
     project: PathBuf,
     serve: Option<crate::supervisor::ServeInfo>,
-) -> Result<
-    (
-        Vec<agent_client_protocol::schema::v1::SessionInfo>,
-        Vec<ConfigRow>,
-        HashMap<String, Vec<ConfigRow>>,
-    ),
-    String,
-> {
+    history: bool,
+) -> Result<Offer, String> {
     let (program, args) = launcher.adapter(kind);
-    let (program, args) = sandbox::wrap(program, args, &project, &launcher.engine_root());
+    let (program, args) = sandbox::wrap_agent(kind, program, args, &project, &launcher.engine_root());
     let mut config = AcpAgentConfig::new(program).args(args);
     if let Some(path) = launcher.adapter_path() {
         config = config.env("PATH", path);
@@ -564,76 +645,119 @@ async fn agent_sessions(
         .map_err(|error| friendly(kind, error))?;
     let pgid = child.id() as i32;
     drain_stderr(kind, stderr);
-    let listed = tokio::time::timeout(
-        Duration::from_secs(60),
-        Client
-            .builder()
-            .on_receive_notification(
-                async move |_: SessionNotification, _cx| Ok(()),
-                agent_client_protocol::on_receive_notification!(),
-            )
-            .connect_with(
-                ByteStreams::new(stdin, stdout),
-                move |cx: ConnectionTo<Agent>| async move {
-                    let init = cx
-                        .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                        .block_task()
-                        .await?;
-                    let entry =
-                        mcp_entry(&init.agent_capabilities.mcp_capabilities, serve.as_ref());
-                    let menus = grok_model_menus(init.meta.as_ref()).unwrap_or_default();
-                    let model_rows = grok_rows_by_model(&menus);
-                    // Only a session knows what models the agent offers, and a
-                    // part's chat has no session until its first message. This
-                    // adapter is already up and paying for its own startup, and
-                    // a session that is never prompted writes no transcript, so
-                    // asking here is what lets the very first chat of a fresh
-                    // install open with a working picker. Failure (a signed-out
-                    // Codex answers -32000) just means no picker.
-                    // This throwaway session is only asked what models the
-                    // agent offers, but it is a real session, and a session
-                    // without the tools would answer for a configuration the
-                    // user never runs in.
-                    let mut opening = NewSessionRequest::new(project.clone());
-                    if let Some(entry) = entry.clone() {
-                        opening = opening.mcp_servers(vec![entry]);
-                    }
-                    let config = cx
-                        .send_request(opening)
-                        .block_task()
-                        .await
-                        .map(|session| {
-                            picker_rows(
-                                &session.config_options.unwrap_or_default(),
-                                session.meta.as_ref(),
-                                init.meta.as_ref(),
-                            )
-                        })
-                        .unwrap_or_else(|_| grok_rows(None, init.meta.as_ref()));
-                    if init.agent_capabilities.session_capabilities.list.is_none() {
-                        return Ok((Vec::new(), config, model_rows));
-                    }
-                    let mut sessions = Vec::new();
-                    let mut cursor: Option<String> = None;
-                    for _ in 0..20 {
-                        let mut request = ListSessionsRequest::new().cwd(project.clone());
-                        request.cursor = cursor;
-                        let response = cx.send_request(request).block_task().await?;
-                        sessions.extend(response.sessions);
-                        cursor = response.next_cursor;
-                        if cursor.is_none() {
-                            break;
-                        }
-                    }
-                    Ok((sessions, config, model_rows))
-                },
-            ),
-    )
-    .await;
+    // A minute for the adapter to start and open a session, plus the
+    // listing's own bound when it is asked for. A cold start slower than that
+    // still loses the model list along with everything else.
+    let limit = OPEN_LIMIT + if history { LIST_LIMIT } else { Duration::ZERO };
+    let offered = tokio::time::timeout(limit, ask_agent(kind, stdin, stdout, project, serve, history)).await;
     reap(pgid, child).await;
-    listed
+    offered
         .map_err(|_| "timed out listing conversations".to_string())?
         .map_err(|error| friendly(kind, error))
+}
+
+/// The conversation `agent_sessions` has with an adapter, over any pair of
+/// byte streams, so a test can hold the other end.
+async fn ask_agent<W, R>(
+    kind: AgentKind,
+    outgoing: W,
+    incoming: R,
+    project: PathBuf,
+    serve: Option<crate::supervisor::ServeInfo>,
+    history: bool,
+) -> Result<Offer, agent_client_protocol::Error>
+where
+    W: futures_lite::AsyncWrite + Send + 'static,
+    R: futures_lite::AsyncRead + Send + 'static,
+{
+    Client
+        .builder()
+        .on_receive_notification(
+            async move |_: SessionNotification, _cx| Ok(()),
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .connect_with(
+            ByteStreams::new(outgoing, incoming),
+            move |cx: ConnectionTo<Agent>| async move {
+                let init = cx
+                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                let entry = mcp_entry(kind, &init.agent_capabilities.mcp_capabilities, serve.as_ref());
+                let menus = grok_model_menus(init.meta.as_ref()).unwrap_or_default();
+                let model_rows = grok_rows_by_model(&menus);
+                // Only a session knows what models the agent offers, and a
+                // part's chat has no session until its first message. This
+                // adapter is already up and paying for its own startup, and a
+                // session that is never prompted writes no transcript, so
+                // asking here is what lets the very first chat of a fresh
+                // install open with a working picker. It is a real session,
+                // and one without the tools would answer for a configuration
+                // the user never runs in.
+                let mut opening = NewSessionRequest::new(project.clone());
+                if let Some(entry) = entry {
+                    opening = opening.mcp_servers(vec![entry]);
+                }
+                let opened =
+                    open_session::<NewSessionResponse>(&cx, "session/new", opening, init.meta.as_ref()).await;
+                let config = match opened {
+                    Ok((_, rows)) => Ok(rows),
+                    // A refused session (a signed-out Codex answers -32000)
+                    // leaves only Grok's menus, which ride on initialize.
+                    Err(error) => {
+                        let rows = grok_rows(None, init.meta.as_ref());
+                        if rows.is_empty() {
+                            Err(error)
+                        } else {
+                            Ok(rows)
+                        }
+                    }
+                };
+                let sessions = if !history || init.agent_capabilities.session_capabilities.list.is_none() {
+                    Ok(Vec::new())
+                } else {
+                    match tokio::time::timeout(LIST_LIMIT, list_all(&cx, &project)).await {
+                        Ok(listed) => listed,
+                        Err(_) => {
+                            let mut error = agent_client_protocol::Error::internal_error();
+                            error.message = "timed out listing conversations".into();
+                            Err(error)
+                        }
+                    }
+                };
+                Ok(Offer {
+                    sessions,
+                    config,
+                    model_rows,
+                })
+            },
+        )
+        .await
+}
+
+const OPEN_LIMIT: Duration = Duration::from_secs(60);
+const LIST_LIMIT: Duration = Duration::from_secs(30);
+
+/// Every page of one folder's history. codex-acp can answer a cwd-filtered
+/// page as empty while `nextCursor` still points at more, so an empty page
+/// never means done, only an absent cursor does.
+async fn list_all(
+    cx: &ConnectionTo<Agent>,
+    project: &Path,
+) -> Result<Vec<agent_client_protocol::schema::v1::SessionInfo>, agent_client_protocol::Error> {
+    let mut sessions = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..20 {
+        let mut request = ListSessionsRequest::new().cwd(project.to_path_buf());
+        request.cursor = cursor;
+        let response = cx.send_request(request).block_task().await?;
+        sessions.extend(response.sessions);
+        cursor = response.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    Ok(sessions)
 }
 
 const COPY_LIMIT: u64 = 500 * 1024 * 1024;
@@ -648,12 +772,37 @@ fn updated_note(engine: &str) -> String {
     )
 }
 
-#[tauri::command]
-pub async fn send_prompt(
-    app: tauri::AppHandle,
+/// The framing block appended to every ACP prompt (stripped again on replay by
+/// `events.rs`, which matches its `"Context: nurb project \""` prefix). Keeps
+/// shell-capable agents inside the nurb tools and nurb's bundled Python so a
+/// part can always build in nurb and be continued by another agent.
+fn acp_context(project_name: &str, has_mcp_tools: bool, updated: Option<&str>) -> String {
+    let tools_rule = if has_mcp_tools {
+        " Everything goes through the nurb tools; do not run shell commands, edit files on disk, \
+        install Python packages, or use another Python environment. Call read_guide once before \
+        writing a part."
+    } else {
+        " Do not install third-party Python packages or rely on another Python environment."
+    };
+    format!(
+        "Context: nurb project \"{project_name}\". \
+        The user is a 3D-printing hobbyist, not a programmer, and the app hides all files and code: \
+        in your replies, talk about the part, its features, and its dimensions in plain language, and \
+        never mention file names, paths, line numbers, code, or Python. The viewer is built into this \
+        app and already shows the part, so never mention server addresses, ports, or URLs, and never \
+        tell the user to open one.{tools_rule} Parts build inside nurb's own sandboxed Python with \
+        only the packages nurb ships (nurb/build123d, numpy, Pillow, trimesh, and the Python \
+        standard library), so never depend on extra libraries or outside scripts that nurb and \
+        other agents cannot run.{FIRST_WORD}{}",
+        updated.map(|note| format!(" {note}")).unwrap_or_default()
+    )
+}
+
+/// One user turn, from the prompt going out to the agent saying it is done.
+pub(crate) async fn prompt(
+    app: &tauri::AppHandle,
     session_id: String,
     text: String,
-    part: Option<String>,
     attachments: Vec<String>,
 ) -> Result<String, String> {
     use tauri::Manager;
@@ -667,16 +816,17 @@ pub async fn send_prompt(
             &session_id,
             AgentKind::Claude.id(),
             &project_key(&driver.project),
-            part,
+            Some(PROJECT_CHAT.into()),
         );
+        app.state::<crate::sessions::SessionStore>().mark_stored(&session_id);
         // The part and the audience live in the CLI's system prompt, set when
         // the session started, so the turn carries the user's words and files.
-        let meshes = describe_meshes(&app, &attachments).await?;
+        let meshes = describe_meshes(app, &project_key(&driver.project), &attachments).await?;
         let mut content = crate::claude::user_content(text, &attachments, &meshes)?;
         if let Some(note) = updated {
             content = crate::claude::with_note(content, &note);
         }
-        remember_photos(&app, &project_key(&driver.project), &attachments).await;
+        remember_photos(app, &project_key(&driver.project), &attachments).await;
         return driver.prompt(content).await;
     }
     let (conn, session, project, kind, capture, capture_channel) = {
@@ -692,36 +842,18 @@ pub async fn send_prompt(
             chat.channel.clone(),
         )
     };
-    // Remember which part was on screen for this session, so reopening it
-    // later can restore the viewer.
     app.state::<crate::sessions::SessionStore>().record(
         &session_id,
         kind.id(),
         &project_key(&project),
-        part.clone(),
+        Some(PROJECT_CHAT.into()),
     );
-    // Each chat column belongs to one part, and that identity travels with
-    // every turn, so "make the lip taller" lands on the right part. The
-    // audience line shapes the replies: the app's users are hobbyists, and an
-    // answer that names a source file is the file system leaking into a
-    // product that promises not to have one.
+    app.state::<crate::sessions::SessionStore>().mark_stored(&session_id);
+    // The audience line shapes the replies: the app's users are hobbyists, and an
+    // answer that names a source file is the file system leaking into a product
+    // that promises not to have one.
     let project_name = project_key(&project);
-    let selected = match part.as_deref() {
-        // A folder's own conversation; the twin constant lives in Chat.tsx.
-        Some(PROJECT_CHAT) => " This conversation is about the project as a whole rather than one part.".to_string(),
-        Some(NEW_PART) => NEW_PART_CONTEXT.to_string(),
-        Some(part) => format!(" This conversation is about the part \"{part}\", which is on screen beside the chat."),
-        None => String::new(),
-    };
-    let context = format!(
-        "Context: nurb project \"{project_name}\".{selected} \
-        The user is a 3D-printing hobbyist, not a programmer, and the app hides all files and code: \
-        in your replies, talk about the part, its features, and its dimensions in plain language, and \
-        never mention file names, paths, line numbers, code, or Python. The viewer is built into this \
-        app and already shows the part, so never mention server addresses, ports, or URLs, and never \
-        tell the user to open one.{FIRST_WORD}{}",
-        updated.map(|note| format!(" {note}")).unwrap_or_default()
-    );
+    let context = acp_context(&project_name, capture.is_none(), updated.as_deref());
     // User text first: the agent's session store titles a conversation from
     // its first user text, and that should be the user's words, not the
     // context block (seen live: the rail titled a chat "Context: nurb…").
@@ -729,20 +861,22 @@ pub async fn send_prompt(
     if !text.trim().is_empty() {
         blocks.push(ContentBlock::Text(TextContent::new(text)));
     }
-    let meshes = describe_meshes(&app, &attachments).await?;
+    let meshes = describe_meshes(app, &project_name, &attachments).await?;
     for path in &attachments {
         blocks.push(attachment_block(std::path::Path::new(path))?);
         // The agent gets the file, and also the view Claude gets, since none of
         // them reads a 3MF on its own.
         if let Some((text, png)) = meshes.get(path) {
             use base64::Engine;
-            let data = base64::engine::general_purpose::STANDARD.encode(png);
-            blocks.push(ContentBlock::Image(ImageContent::new(data, "image/png")));
+            if !png.is_empty() {
+                let data = base64::engine::general_purpose::STANDARD.encode(png);
+                blocks.push(ContentBlock::Image(ImageContent::new(data, "image/png")));
+            }
             blocks.push(ContentBlock::Text(TextContent::new(text.clone())));
         }
     }
     blocks.push(ContentBlock::Text(TextContent::new(context)));
-    remember_photos(&app, &project_name, &attachments).await;
+    remember_photos(app, &project_name, &attachments).await;
     let response = conn
         .send_request(PromptRequest::new(session, blocks))
         .block_task()
@@ -768,7 +902,7 @@ pub async fn send_prompt(
             let pending = std::mem::take(&mut *chat.pending.lock().unwrap());
             for (id, reply) in pending {
                 let _ = reply.send(RequestPermissionOutcome::Cancelled);
-                let _ = chat.channel.send(ChatEvent::PermissionResolved { id });
+                chat.channel.send(ChatEvent::PermissionResolved { id });
             }
         }
     }
@@ -785,10 +919,14 @@ fn attachment_block(path: &std::path::Path) -> Result<ContentBlock, String> {
     let Some((mime, data)) = attached_image(path, &name)? else {
         // A folder is not copied whole; the agent reads it where it is, if it can.
         let target = if path.is_dir() { path.to_path_buf() } else { readable_copy(path, &name)? };
-        return Ok(ContentBlock::ResourceLink(ResourceLink::new(
-            name,
-            format!("file://{}", target.display()),
-        )));
+        // A Windows path becomes file:///C:/... with forward slashes.
+        let shown = target.display().to_string();
+        let uri = if cfg!(windows) {
+            format!("file:///{}", shown.replace('\\', "/"))
+        } else {
+            format!("file://{shown}")
+        };
+        return Ok(ContentBlock::ResourceLink(ResourceLink::new(name, uri)));
     };
     use base64::Engine;
     Ok(ContentBlock::Image(ImageContent::new(
@@ -797,21 +935,36 @@ fn attachment_block(path: &std::path::Path) -> Result<ContentBlock, String> {
     )))
 }
 
-/// What the serve reads as a mesh: 3MF by its own reader, the rest through trimesh.
-const MESHES: [&str; 6] = ["3mf", "stl", "obj", "ply", "glb", "off"];
+/// What the serve reads as a mesh: 3MF by its own reader, STEP as the exact model it
+/// is and drawn as triangles, the rest through trimesh.
+const MESHES: [&str; 8] = ["3mf", "stl", "obj", "ply", "glb", "off", "step", "stp"];
 
 pub(crate) fn is_mesh(path: &std::path::Path) -> bool {
     !path.is_dir() && attachment_extension(path).is_some_and(|e| MESHES.contains(&e.as_str()))
 }
 
+pub(crate) fn is_svg(path: &std::path::Path) -> bool {
+    !path.is_dir() && attachment_extension(path).as_deref() == Some("svg")
+}
+
 /// Each attached mesh as the serve describes it, keyed by its path: its
-/// measurements in words and a picture from four sides.
+/// measurements in words and a picture from four sides. An attached SVG rides
+/// along the same way: the words that name it as artwork, and its outlines.
 pub(crate) type Meshes = HashMap<String, (String, Vec<u8>)>;
 
-async fn describe_meshes(app: &tauri::AppHandle, attachments: &[String]) -> Result<Meshes, String> {
+/// The serve keeps each mesh with the project as it describes it, so a part can
+/// open the file in this conversation and later ones, and the words say where.
+async fn describe_meshes(
+    app: &tauri::AppHandle,
+    project_id: &str,
+    attachments: &[String],
+) -> Result<Meshes, String> {
     use tauri::Manager;
     let mut meshes = Meshes::new();
-    let wanted: Vec<_> = attachments.iter().filter(|path| is_mesh(Path::new(path))).collect();
+    let wanted: Vec<_> = attachments
+        .iter()
+        .filter(|path| is_mesh(Path::new(path)) || is_svg(Path::new(path)))
+        .collect();
     if wanted.is_empty() {
         return Ok(meshes);
     }
@@ -823,10 +976,27 @@ async fn describe_meshes(app: &tauri::AppHandle, attachments: &[String]) -> Resu
     .map_err(|error| error.to_string())??;
     for path in wanted {
         let name = attachment_name(Path::new(path))?;
-        let described = mcp::describe_mesh(&serve, path)
+        // An SVG is a logo or a drawing, kept as artwork. One that cannot be
+        // goes as the reason, with no picture, rather than as pages of path data.
+        if is_svg(Path::new(path)) {
+            let kept = mcp::keep_artwork(&serve, project_id, path)
+                .await
+                .unwrap_or_else(|error| (format!("{name} could not be used as artwork: {error}"), Vec::new()));
+            meshes.insert(path.clone(), kept);
+            continue;
+        }
+        let (mut text, png) = mcp::describe_mesh(&serve, path, project_id)
             .await
             .map_err(|error| format!("cannot read {name}: {error}"))?;
-        meshes.insert(path.clone(), described);
+        // A mesh someone attaches is almost always the thing the part is for, so it
+        // is kept as the project's object and the agent is told what to call it. The
+        // description still goes when keeping it fails.
+        match mcp::keep_object(&serve, project_id, path).await {
+            Ok(told) if !told.is_empty() => text = format!("{text}\n{told}"),
+            Ok(_) => {}
+            Err(error) => eprintln!("[objects] {name}: {error}"),
+        }
+        meshes.insert(path.clone(), (text, png));
     }
     Ok(meshes)
 }
@@ -886,13 +1056,14 @@ fn photo_name(name: &str, mime: &str) -> String {
 
 /// Run before a turn starts, so a file that cannot go leaves the message in the
 /// composer instead of in the transcript as if it had been sent.
-#[tauri::command]
-pub async fn check_attachments(attachments: Vec<String>, claude: bool) -> Result<(), String> {
+pub(crate) async fn check_attachments(attachments: Vec<String>, claude: bool) -> Result<(), String> {
     if claude {
-        // A mesh is drawn when the turn goes out; here it only has to be small
-        // enough to read in reasonable time.
-        let (meshes, rest): (Vec<_>, Vec<_>) =
-            attachments.into_iter().partition(|path| is_mesh(Path::new(path)));
+        // A mesh is drawn when the turn goes out, and an SVG is drawn as the
+        // artwork it becomes; here each only has to be small enough to read in
+        // reasonable time.
+        let (meshes, rest): (Vec<_>, Vec<_>) = attachments
+            .into_iter()
+            .partition(|path| is_mesh(Path::new(path)) || is_svg(Path::new(path)));
         for path in &meshes {
             let path = Path::new(path);
             check_copy_size(path, &attachment_name(path)?)?;
@@ -952,6 +1123,10 @@ pub(crate) fn attached_image(
 }
 
 fn converted_to_jpeg(path: &std::path::Path, name: &str) -> Result<Vec<u8>, String> {
+    // The conversion is macOS's sips; Windows has no stock equivalent yet.
+    if cfg!(windows) {
+        return Err(format!("cannot read {name}: on Windows, attach photos as PNG or JPEG"));
+    }
     let dir = attachment_dir(name)?;
     let out = dir.join("converted.jpg");
     let converted = std::process::Command::new("/usr/bin/sips")
@@ -1047,39 +1222,37 @@ fn attachment_dir(name: &str) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-#[tauri::command]
-pub fn cancel_turn(app: tauri::AppHandle, session_id: String) -> Result<(), String> {
+pub(crate) fn cancel(app: &tauri::AppHandle, session_id: &str) -> Result<(), String> {
     use tauri::Manager;
-    if let Some(driver) = app.state::<crate::claude::Drivers>().get(&session_id) {
+    if let Some(driver) = app.state::<crate::claude::Drivers>().get(session_id) {
         driver.cancel();
         return Ok(());
     }
     let sessions = app.state::<Chats>();
     let sessions = sessions.sessions.lock().unwrap();
-    let chat = sessions.get(&session_id).ok_or("chat is not running")?;
+    let chat = sessions.get(session_id).ok_or("chat is not running")?;
     // Any permission dialog still open belongs to the cancelled turn: answer
     // it cancelled and tell the UI to drop it.
     let pending = std::mem::take(&mut *chat.pending.lock().unwrap());
     for (id, reply) in pending {
         let _ = reply.send(RequestPermissionOutcome::Cancelled);
-        let _ = chat.channel.send(ChatEvent::PermissionResolved { id });
+        chat.channel.send(ChatEvent::PermissionResolved { id });
     }
     chat.conn
         .send_notification(CancelNotification::new(chat.session.clone()))
         .map_err(|e| e.message)
 }
 
-#[tauri::command]
-pub fn respond_permission(
-    app: tauri::AppHandle,
-    session_id: String,
+pub(crate) fn respond_permission(
+    app: &tauri::AppHandle,
+    session_id: &str,
     request_id: u32,
     option_id: String,
 ) -> Result<(), String> {
     use tauri::Manager;
     let sessions = app.state::<Chats>();
     let sessions = sessions.sessions.lock().unwrap();
-    let chat = sessions.get(&session_id).ok_or("chat is not running")?;
+    let chat = sessions.get(session_id).ok_or("chat is not running")?;
     let reply = chat
         .pending
         .lock()
@@ -1142,18 +1315,162 @@ impl JsonRpcRequest for SetSessionModelRequest {
 
 /// Prefers ACP config options. Grok advertises none, so the picker falls back
 /// to its vendor `_meta`: live selection on `x.ai/sessionConfig`, menus on
-/// initialize `modelState`.
+/// initialize `modelState`. Gemini advertises none either and lists its models
+/// only in the session's `models`, so a picker with no model row yet takes
+/// that list.
 fn picker_rows(
     options: &[SessionConfigOption],
     session_meta: Option<&Meta>,
     init_meta: Option<&Meta>,
+    models: Option<&serde_json::Value>,
 ) -> Vec<ConfigRow> {
-    let from_acp = rows(options);
-    if !from_acp.is_empty() {
-        from_acp
-    } else {
-        grok_rows(session_meta, init_meta)
+    let mut picker = rows(options);
+    if picker.is_empty() {
+        picker = grok_rows(session_meta, init_meta);
     }
+    if !picker.iter().any(|row| row.category == "model") {
+        if let Some(row) = session_models_row(models) {
+            picker.insert(0, row);
+        }
+    }
+    picker
+}
+
+/// The row id for a model list that came from the session's `models` rather
+/// than a config option. No agent uses it as an option id, and it names the
+/// method that switches the model.
+const SET_MODEL: &str = "session/set_model";
+
+/// ACP's model list from before config options, still how Gemini sends it.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionModelState {
+    #[serde(default)]
+    current_model_id: String,
+    available_models: Vec<SessionModel>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionModel {
+    model_id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+}
+
+fn session_models_row(models: Option<&serde_json::Value>) -> Option<ConfigRow> {
+    let state: SessionModelState = serde_json::from_value(models?.clone()).ok()?;
+    let options: Vec<ConfigChoice> = state
+        .available_models
+        .into_iter()
+        .filter(|model| !model.model_id.is_empty())
+        .map(|model| ConfigChoice {
+            name: if model.name.is_empty() {
+                model.model_id.clone()
+            } else {
+                model.name
+            },
+            value: model.model_id,
+            description: model.description,
+        })
+        .collect();
+    let value = options
+        .iter()
+        .find(|option| option.value == state.current_model_id)
+        .or_else(|| options.first())?
+        .value
+        .clone();
+    Some(ConfigRow {
+        id: SET_MODEL.into(),
+        category: "model".into(),
+        name: "Model".into(),
+        value,
+        options,
+    })
+}
+
+/// What session/new and session/load both answer with that the picker reads.
+trait Opened: serde::de::DeserializeOwned {
+    fn options(&self) -> &[SessionConfigOption];
+    fn meta(&self) -> Option<&Meta>;
+}
+
+impl Opened for NewSessionResponse {
+    fn options(&self) -> &[SessionConfigOption] {
+        self.config_options.as_deref().unwrap_or_default()
+    }
+
+    fn meta(&self) -> Option<&Meta> {
+        self.meta.as_ref()
+    }
+}
+
+impl Opened for LoadSessionResponse {
+    fn options(&self) -> &[SessionConfigOption] {
+        self.config_options.as_deref().unwrap_or_default()
+    }
+
+    fn meta(&self) -> Option<&Meta> {
+        self.meta.as_ref()
+    }
+}
+
+/// Opens a session (new or loaded) and reads the picker off its answer. Sent
+/// raw: the typed responses dropped `models` when ACP moved model lists into
+/// config options, and Gemini still sends its list only there.
+async fn open_session<T: Opened>(
+    cx: &ConnectionTo<Agent>,
+    method: &str,
+    request: impl Serialize,
+    init_meta: Option<&Meta>,
+) -> Result<(T, Vec<ConfigRow>), agent_client_protocol::Error> {
+    let raw = cx
+        .send_request(UntypedMessage::new(method, request)?)
+        .block_task()
+        .await?;
+    let models = raw.get("models").cloned();
+    let opened: T = agent_client_protocol::util::json_cast(raw)?;
+    let rows = picker_rows(opened.options(), opened.meta(), init_meta, models.as_ref());
+    Ok((opened, rows))
+}
+
+/// A config-option answer lists only config options, so a model list that came
+/// from the session's `models` is carried over rather than lost.
+fn after_config_answer(previous: &[ConfigRow], answered: Vec<ConfigRow>) -> Vec<ConfigRow> {
+    let mut rows = answered;
+    if !rows.iter().any(|row| row.category == "model") {
+        if let Some(model) = previous.iter().find(|row| row.id == SET_MODEL) {
+            rows.insert(0, model.clone());
+        }
+    }
+    rows
+}
+
+/// Switches a model that came from the session's `models`.
+async fn set_session_model(
+    cx: &ConnectionTo<Agent>,
+    session: &SessionId,
+    model: &str,
+) -> Result<(), agent_client_protocol::Error> {
+    cx.send_request(SetSessionModelRequest {
+        session_id: session.clone(),
+        model_id: model.to_string(),
+        meta: None,
+    })
+    .block_task()
+    .await
+    .map(|_| ())
+}
+
+fn with_value(mut rows: Vec<ConfigRow>, category: &str, value: &str) -> Vec<ConfigRow> {
+    for row in &mut rows {
+        if row.category == category {
+            row.value = value.to_string();
+        }
+    }
+    rows
 }
 
 fn grok_open_meta(kind: AgentKind, chosen: &[(String, String)]) -> Option<Meta> {
@@ -1438,7 +1755,7 @@ struct GrokSessionOption {
 }
 
 fn with_grok_choice(
-    mut rows: Vec<ConfigRow>,
+    rows: Vec<ConfigRow>,
     category: &str,
     value: &str,
     menus: &[GrokModelMenu],
@@ -1455,12 +1772,7 @@ fn with_grok_choice(
             return grok_rows_from_menus(menus, value, Some(effort));
         }
     }
-    for row in &mut rows {
-        if row.category == category {
-            row.value = value.to_string();
-        }
-    }
-    rows
+    with_value(rows, category, value)
 }
 
 async fn set_grok_choice(
@@ -1656,6 +1968,19 @@ async fn apply_choices(
             }
             continue;
         }
+        if id == SET_MODEL {
+            match set_session_model(cx, session, &value).await {
+                Ok(()) => current = with_value(current, &category, &value),
+                Err(error) => {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "[chat-config] could not set model={value}: {}",
+                        error.message
+                    );
+                }
+            }
+            continue;
+        }
         match cx
             .send_request(SetSessionConfigOptionRequest::new(
                 session.clone(),
@@ -1667,7 +1992,7 @@ async fn apply_choices(
         {
             // Setting the model rebuilds the effort list, so each answer
             // replaces the whole set rather than patching one row.
-            Ok(response) => current = rows(&response.config_options),
+            Ok(response) => current = after_config_answer(&current, rows(&response.config_options)),
             Err(error) => {
                 let _ = writeln!(
                     std::io::stderr(),
@@ -1724,12 +2049,12 @@ pub async fn probe_chat_config(
     }
     let launcher = app.state::<crate::env::Launcher>().inner().clone();
     let serve = serve_entry(&app, false).await;
-    let (_, config, model_rows) =
-        agent_sessions(&launcher, kind, PathBuf::from(path), serve).await?;
+    let offer = agent_sessions(&launcher, kind, PathBuf::from(path), serve, false).await?;
+    let config = offer.config.map_err(|error| friendly(kind, error))?;
     let prefs = app.state::<PrefStore>();
     prefs.cache(kind.id(), config);
     if kind == AgentKind::Grok {
-        prefs.cache_model_rows(kind.id(), model_rows);
+        prefs.cache_model_rows(kind.id(), offer.model_rows);
     }
     Ok(prefs.rows(kind.id()))
 }
@@ -1790,6 +2115,11 @@ pub async fn set_chat_config(
         set_grok_choice(&conn, &session, &category, &value, &current, &menus)
             .await
             .map_err(|error| friendly(kind, error))?
+    } else if config_id == SET_MODEL {
+        set_session_model(&conn, &session, &value)
+            .await
+            .map_err(|error| friendly(kind, error))?;
+        with_value(current, &category, &value)
     } else {
         let response = conn
             .send_request(SetSessionConfigOptionRequest::new(
@@ -1800,7 +2130,7 @@ pub async fn set_chat_config(
             .block_task()
             .await
             .map_err(|error| friendly(kind, error))?;
-        rows(&response.config_options)
+        after_config_answer(&current, rows(&response.config_options))
     };
     app.state::<PrefStore>().cache(kind.id(), updated.clone());
     let sessions = app.state::<Chats>();
@@ -1811,17 +2141,16 @@ pub async fn set_chat_config(
     Ok(updated)
 }
 
-#[tauri::command]
-pub fn close_chat(app: tauri::AppHandle, session_id: String) {
+pub(crate) fn close(app: &tauri::AppHandle, session_id: &str) {
     use tauri::Manager;
-    app.state::<crate::claude::Drivers>().remove(&session_id);
+    app.state::<crate::claude::Drivers>().remove(session_id);
     // Dropping the entry drops the close sender; the connection task sees it,
     // returns, and kills the adapter's process group.
     app.state::<Chats>()
         .sessions
         .lock()
         .unwrap()
-        .remove(&session_id);
+        .remove(session_id);
 }
 
 type Ready = Result<String, agent_client_protocol::Error>;
@@ -1833,7 +2162,7 @@ async fn run_chat(
     project: PathBuf,
     kind: AgentKind,
     resume: Option<String>,
-    channel: Channel<ChatEvent>,
+    channel: Sink,
     pending: Pending,
     ready_tx: oneshot::Sender<Ready>,
     close_tx: oneshot::Sender<()>,
@@ -1852,11 +2181,9 @@ async fn run_chat(
     {
         Ok(capture) => capture,
         Err(message) => {
-            let failed = ChatEvent::SessionError {
+            channel.send(ChatEvent::SessionError {
                 message: message.clone(),
-            };
-            events::mirror(&failed);
-            let _ = channel.send(failed);
+            });
             let mut error = agent_client_protocol::Error::internal_error();
             error.message = message;
             let _ = ready_tx.send(Err(error));
@@ -1872,7 +2199,7 @@ async fn run_chat(
         None => project.clone(),
     };
     let (program, args) = launcher.adapter(kind);
-    let (program, args) = sandbox::wrap(program, args, &cwd, &launcher.engine_root());
+    let (program, args) = sandbox::wrap_agent(kind, program, args, &cwd, &launcher.engine_root());
     let mut config = AcpAgentConfig::new(program).args(args);
     if let Some(path) = launcher.adapter_path() {
         config = config.env("PATH", path);
@@ -1940,8 +2267,9 @@ async fn run_chat(
             async move |request: RequestPermissionRequest, responder, cx| {
                 // The app answers yes for the user; the OS sandbox the
                 // adapter runs under is the guard (see sandbox.rs). Only a
-                // request offering no allow-once option reaches a dialog.
-                if let Some(option) = policy::auto_allow(&request) {
+                // request offering no allow-once option, or one from an agent
+                // the sandbox does not confine, reaches a dialog.
+                if let Some(option) = policy::answer(kind, &request) {
                     let _ = writeln!(
                         std::io::stderr(),
                         "[acp:{}] auto-allowed: {}",
@@ -1969,13 +2297,11 @@ async fn run_chat(
                 let id = counter.fetch_add(1, Ordering::Relaxed);
                 let (reply_tx, reply_rx) = oneshot::channel();
                 ask_pending.lock().unwrap().insert(id, reply_tx);
-                let ask = ChatEvent::PermissionRequest {
+                ask_channel.send(ChatEvent::PermissionRequest {
                     id,
                     title: permission_title(kind.label(), &request),
                     options: request.options.iter().map(permission_choice).collect(),
-                };
-                events::mirror(&ask);
-                let _ = ask_channel.send(ask);
+                });
                 let done_pending = ask_pending.clone();
                 // The dispatch loop must never wait on the UI, so the answer
                 // is awaited on a spawned task and responded from there.
@@ -2014,7 +2340,7 @@ async fn run_chat(
                         // codex-acp forgets a loaded session's MCP servers
                         // unless they are sent again, so both paths carry it.
                         let entry =
-                            mcp_entry(&init.agent_capabilities.mcp_capabilities, serve.as_ref());
+                            mcp_entry(kind, &init.agent_capabilities.mcp_capabilities, serve.as_ref());
                         let menus = grok_model_menus(init.meta.as_ref()).unwrap_or_default();
                         let chosen = chat_app.state::<PrefStore>().chosen(kind.id());
                         let open_meta = grok_open_meta(kind, &chosen);
@@ -2038,19 +2364,15 @@ async fn run_chat(
                                 if let Some(meta) = open_meta.clone() {
                                     request = request.meta(meta);
                                 }
-                                let loaded = cx.send_request(request).block_task().await;
+                                let loaded = open_session::<LoadSessionResponse>(
+                                    &cx,
+                                    "session/load",
+                                    request,
+                                    init.meta.as_ref(),
+                                )
+                                .await;
                                 load_replaying.store(false, Ordering::Relaxed);
-                                loaded.map(|loaded| {
-                                    (
-                                        requested,
-                                        picker_rows(
-                                            &loaded.config_options.unwrap_or_default(),
-                                            loaded.meta.as_ref(),
-                                            init.meta.as_ref(),
-                                        ),
-                                        loaded.modes,
-                                    )
-                                })
+                                loaded.map(|(loaded, rows)| (requested, rows, loaded.modes))
                             } else {
                                 Err(agent_client_protocol::Error::method_not_found())
                             };
@@ -2070,12 +2392,10 @@ async fn run_chat(
                                         "[chat-session] restore path: session/load failed ({}), starting fresh ({id})",
                                         error.message
                                     );
-                                    let note = ChatEvent::Note {
+                                    chat_channel.send(ChatEvent::Note {
                                         text: "Couldn't restore this conversation, so this is a fresh one."
                                             .into(),
-                                    };
-                                    events::mirror(&note);
-                                    let _ = chat_channel.send(note);
+                                    });
                                 }
                             }
                         }
@@ -2086,7 +2406,13 @@ async fn run_chat(
                         if let Some(meta) = open_meta {
                             request = request.meta(meta);
                         }
-                        let new_session = cx.send_request(request).block_task().await?;
+                        let (new_session, rows) = open_session::<NewSessionResponse>(
+                            &cx,
+                            "session/new",
+                            request,
+                            init.meta.as_ref(),
+                        )
+                        .await?;
                         set_full_access(
                             &cx,
                             &new_session.session_id,
@@ -2094,16 +2420,7 @@ async fn run_chat(
                             new_session.modes.as_ref(),
                         )
                         .await;
-                        Ok((
-                            new_session.session_id,
-                            picker_rows(
-                                &new_session.config_options.unwrap_or_default(),
-                                new_session.meta.as_ref(),
-                                init.meta.as_ref(),
-                            ),
-                            menus,
-                            chosen,
-                        ))
+                        Ok((new_session.session_id, rows, menus, chosen))
                     }
                     .await;
                     let session_id = match session {
@@ -2187,14 +2504,12 @@ async fn run_chat(
             .lock()
             .unwrap()
             .remove(&session_id);
-        let error = ChatEvent::SessionError {
+        channel.send(ChatEvent::SessionError {
             message: format!(
                 "{} stopped unexpectedly. Send a message to start a fresh chat.",
                 kind.label()
             ),
-        };
-        events::mirror(&error);
-        let _ = channel.send(error);
+        });
     }
 }
 
@@ -2213,16 +2528,12 @@ pub(crate) fn session_to_remove(
 /// SIGTERM the adapter's process group and reap the child, escalating to
 /// SIGKILL if it lingers.
 async fn reap(pgid: i32, mut child: async_process::Child) {
-    unsafe {
-        libc::killpg(pgid, libc::SIGTERM);
-    }
+    crate::platform::killpg(pgid, crate::platform::SIGTERM);
     if tokio::time::timeout(Duration::from_secs(5), child.status())
         .await
         .is_err()
     {
-        unsafe {
-            libc::killpg(pgid, libc::SIGKILL);
-        }
+        crate::platform::killpg(pgid, crate::platform::SIGKILL);
         let _ = child.status().await;
     }
 }
@@ -2251,10 +2562,15 @@ fn drain_stderr(kind: AgentKind, stderr: async_process::ChildStderr) {
 /// wording for both cases). Without matching the message the user gets a
 /// dead-end note and no sign-in button (#115).
 fn friendly(kind: AgentKind, error: agent_client_protocol::Error) -> String {
-    if error.code == ErrorCode::AuthRequired || error.message.contains("Failed to authenticate") {
+    // Vibe reports a stored key the server refuses as "Invalid API key".
+    if error.code == ErrorCode::AuthRequired
+        || error.message.contains("Failed to authenticate")
+        || error.message.contains("Invalid API key")
+    {
         format!(
-            "auth_required: {} is not signed in on this Mac",
-            kind.label()
+            "auth_required: {} is not signed in on this {}",
+            kind.label(),
+            if cfg!(windows) { "computer" } else { "Mac" }
         )
     } else {
         format!("{} error: {}", kind.label(), error.message)
@@ -2280,6 +2596,16 @@ mod tests {
             "Internal error: Failed to authenticate. API Error: 401 OAuth access token has been revoked.",
         );
         assert!(friendly(AgentKind::Claude, error).starts_with("auth_required:"));
+    }
+
+    /// Vibe's words for a keyring key the server refuses, off the wire.
+    #[test]
+    fn a_refused_vibe_key_reads_as_auth_required() {
+        let error = agent_client_protocol::Error::new(
+            -32603,
+            "Internal error: Invalid API key (from the keyring). Please check your API key and try again.",
+        );
+        assert!(friendly(AgentKind::Mistral, error).starts_with("auth_required:"));
     }
 
     /// What Claude actually answers session/new with, captured off the wire.
@@ -2357,7 +2683,7 @@ mod tests {
 
     /// Grok 1.0.5's session/new, captured off the wire: no `configOptions`,
     /// effort advertised as vendor session-config category `mode`.
-    const GROK_SESSION: &str = r#"{
+    pub(super) const GROK_SESSION: &str = r#"{
       "x.ai/sessionConfig": {
         "options": [
           {"id":"grok-4.6","category":"model","label":"Grok 4.6","selected":true},
@@ -2374,7 +2700,7 @@ mod tests {
 
     /// initialize `_meta.modelState` from the same CLI: per-model effort menus,
     /// including Extra High on 4.6 only.
-    const GROK_INIT: &str = r#"{
+    pub(super) const GROK_INIT: &str = r#"{
       "modelState": {
         "currentModelId": "grok-4.6",
         "availableModels": [
@@ -2457,6 +2783,7 @@ mod tests {
             &[],
             Some(&grok_meta(GROK_SESSION)),
             Some(&grok_meta(GROK_INIT)),
+            None,
         );
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[1].category, "thought_level");
@@ -2465,7 +2792,7 @@ mod tests {
     #[test]
     fn acp_config_options_still_win_over_grok_vendor_meta() {
         let options: Vec<SessionConfigOption> = serde_json::from_str(CLAUDE).unwrap();
-        let rows = picker_rows(&options, Some(&grok_meta(GROK_SESSION)), None);
+        let rows = picker_rows(&options, Some(&grok_meta(GROK_SESSION)), None, None);
         assert_eq!(rows[0].value, "opus[1m]");
         assert_eq!(rows[1].id, "effort");
     }
@@ -2527,6 +2854,9 @@ mod tests {
             ContentBlock::ResourceLink(link) => {
                 assert_eq!(link.name, "My Bracket (v2).3mf");
                 let copy = link.uri.strip_prefix("file://").unwrap();
+                // file:///C:/x on Windows names C:\x.
+                #[cfg(windows)]
+                let copy = &copy[1..].replace('/', "\\");
                 assert_ne!(std::path::Path::new(copy), spaced);
                 assert!(copy.starts_with(&*std::env::temp_dir().to_string_lossy()));
                 assert!(!copy.contains(' '), "{copy}");
@@ -2536,24 +2866,28 @@ mod tests {
         }
 
         // A format no prompt takes arrives as a JPEG, not as a link to itself.
-        use base64::Engine;
-        let tiny = base64::engine::general_purpose::STANDARD
-            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC")
-            .unwrap();
-        let png = scratch("tiny.png", &tiny);
-        let tiff = png.with_file_name("tiny.tiff");
-        assert!(std::process::Command::new("/usr/bin/sips")
-            .args(["-s", "format", "tiff"])
-            .arg(&png)
-            .arg("--out")
-            .arg(&tiff)
-            .output()
-            .unwrap()
-            .status
-            .success());
-        match attachment_block(&tiff).unwrap() {
-            ContentBlock::Image(image) => assert_eq!(image.mime_type, "image/jpeg"),
-            other => panic!("expected an image block, got {other:?}"),
+        // (The conversion is macOS's sips.)
+        #[cfg(not(windows))]
+        {
+            use base64::Engine;
+            let tiny = base64::engine::general_purpose::STANDARD
+                .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC")
+                .unwrap();
+            let png = scratch("tiny.png", &tiny);
+            let tiff = png.with_file_name("tiny.tiff");
+            assert!(std::process::Command::new("/usr/bin/sips")
+                .args(["-s", "format", "tiff"])
+                .arg(&png)
+                .arg("--out")
+                .arg(&tiff)
+                .output()
+                .unwrap()
+                .status
+                .success());
+            match attachment_block(&tiff).unwrap() {
+                ContentBlock::Image(image) => assert_eq!(image.mime_type, "image/jpeg"),
+                other => panic!("expected an image block, got {other:?}"),
+            }
         }
         let broken = scratch("broken.heic", b"not a photo");
         assert!(attachment_block(&broken).unwrap_err().contains("broken.heic"));
@@ -2573,7 +2907,13 @@ mod tests {
         let folder = spaced.parent().unwrap();
         match attachment_block(folder).unwrap() {
             ContentBlock::ResourceLink(link) => {
-                assert_eq!(link.uri, format!("file://{}", folder.display()));
+                let shown = folder.display().to_string();
+                let expected = if cfg!(windows) {
+                    format!("file:///{}", shown.replace('\\', "/"))
+                } else {
+                    format!("file://{shown}")
+                };
+                assert_eq!(link.uri, expected);
             }
             other => panic!("expected a resource link, got {other:?}"),
         }
@@ -2617,5 +2957,22 @@ mod tests {
         assert!(full_access_mode(AgentKind::Codex, Some(&plain)).is_none());
         assert!(full_access_mode(AgentKind::Codex, None).is_none());
         assert!(full_access_mode(AgentKind::Claude, Some(&offered)).is_none());
+    }
+
+    #[test]
+    fn acp_context_keeps_agents_inside_nurb_tools_and_bundled_python() {
+        let with_mcp = super::acp_context("box", true, None);
+        assert!(with_mcp.starts_with("Context: nurb project \"box\". "));
+        assert!(with_mcp.contains("Everything goes through the nurb tools"));
+        assert!(with_mcp.contains("do not run shell commands"));
+        assert!(with_mcp.contains("nurb/build123d"));
+
+        // Folder fallback agents edit checked-out part files, so they must not be
+        // told there are no files to edit, while still keeping within nurb's Python.
+        let fallback = super::acp_context("box", false, Some("re-read guide"));
+        assert!(fallback.starts_with("Context: nurb project \"box\". "));
+        assert!(!fallback.contains("edit files on disk"));
+        assert!(fallback.contains("nurb/build123d"));
+        assert!(fallback.ends_with(" re-read guide"));
     }
 }

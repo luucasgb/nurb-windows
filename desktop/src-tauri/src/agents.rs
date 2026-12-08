@@ -5,14 +5,18 @@
 //! Codex runs through an npm adapter the app provisions, and that adapter
 //! bundles its agent's real CLI (codex-acp carries @openai/codex). Gemini's
 //! official CLI speaks ACP itself and is provisioned beside it, so nothing has
-//! to be on the user's PATH except node/npx. Cursor and Grok ship CLIs that speak ACP natively, and Claude's CLI is driven directly in stream-json (see claude.rs), so the app never installs those three: it finds the binary the
+//! to be on the user's PATH except node/npx. Cursor, Grok, Antigravity and Mistral Vibe ship CLIs that speak ACP natively, and Claude's CLI is driven directly in stream-json (see claude.rs), so the app never installs those five: it finds the binary the
 //! vendor's own installer put on the machine. Signing in through the app
 //! shares credentials with any terminal install either way, because every
-//! agent reads its own store (~/.claude, ~/.codex, Cursor's, ~/.grok).
+//! agent reads its own store (~/.claude, ~/.codex, Cursor's, ~/.grok, Antigravity's Keychain entry, and Vibe's keyring entry).
 
+#[cfg(not(windows))]
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+
+
+use crate::platform::NoWindow;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -24,12 +28,20 @@ pub enum AgentKind {
     Gemini,
     Cursor,
     Grok,
+    /// Google's Antigravity CLI, `agy`, which signs in with a Google account
+    /// instead of the API key Gemini needs.
+    Antigravity,
+    /// Mistral's Vibe CLI, whose `vibe-acp` signs in with a Mistral account
+    /// and runs on the models that account's Le Chat or Vibe plan includes.
+    Mistral,
 }
 
-pub const ALL: [AgentKind; 5] = [
+pub const ALL: [AgentKind; 7] = [
     AgentKind::Claude,
     AgentKind::Codex,
     AgentKind::Gemini,
+    AgentKind::Antigravity,
+    AgentKind::Mistral,
     AgentKind::Cursor,
     AgentKind::Grok,
 ];
@@ -42,6 +54,8 @@ impl AgentKind {
             "gemini" => Ok(Self::Gemini),
             "cursor" => Ok(Self::Cursor),
             "grok" => Ok(Self::Grok),
+            "antigravity" => Ok(Self::Antigravity),
+            "mistral" => Ok(Self::Mistral),
             other => Err(format!("unknown agent: {other}")),
         }
     }
@@ -53,6 +67,8 @@ impl AgentKind {
             Self::Gemini => "gemini",
             Self::Cursor => "cursor",
             Self::Grok => "grok",
+            Self::Antigravity => "antigravity",
+            Self::Mistral => "mistral",
         }
     }
 
@@ -65,6 +81,21 @@ impl AgentKind {
             Self::Gemini => "Gemini",
             Self::Cursor => "Cursor",
             Self::Grok => "Grok",
+            Self::Antigravity => "Antigravity",
+            Self::Mistral => "Mistral",
+        }
+    }
+
+    /// The company a conversation goes to, which a phone names before the first send.
+    pub fn maker(self) -> &'static str {
+        match self {
+            Self::Claude => "Anthropic",
+            Self::Codex => "OpenAI",
+            Self::Gemini => "Google",
+            Self::Cursor => "Cursor",
+            Self::Grok => "xAI",
+            Self::Antigravity => "Google",
+            Self::Mistral => "Mistral AI",
         }
     }
 
@@ -72,9 +103,9 @@ impl AgentKind {
     /// release weekly, so no ranges. None for the ACP-native CLIs.
     pub fn adapter(self) -> Option<&'static str> {
         match self {
-            Self::Codex => Some("@agentclientprotocol/codex-acp@2.5.0"),
+            Self::Codex => Some("@agentclientprotocol/codex-acp@2.12.1"),
             Self::Gemini => Some("@google/gemini-cli@0.66.0"),
-            Self::Claude | Self::Cursor | Self::Grok => None,
+            Self::Claude | Self::Cursor | Self::Grok | Self::Antigravity | Self::Mistral => None,
         }
     }
 
@@ -84,7 +115,7 @@ impl AgentKind {
         match self {
             Self::Codex => Some("codex-acp"),
             Self::Gemini => Some("gemini"),
-            Self::Claude | Self::Cursor | Self::Grok => None,
+            Self::Claude | Self::Cursor | Self::Grok | Self::Antigravity | Self::Mistral => None,
         }
     }
 
@@ -100,6 +131,9 @@ impl AgentKind {
             // sure to be Cursor's.
             Self::Cursor => Some(("cursor-agent", &["acp"])),
             Self::Grok => Some(("grok", &["agent", "stdio"])),
+            Self::Antigravity => Some(("agy", &["acp"])),
+            // Vibe installs its ACP server as a binary of its own beside `vibe`.
+            Self::Mistral => Some(("vibe-acp", &[])),
             Self::Codex | Self::Gemini => None,
         }
     }
@@ -114,9 +148,12 @@ impl AgentKind {
             Self::Claude => &[".local/bin", ".claude/local"],
             Self::Cursor => &[".local/bin"],
             Self::Grok => &[".grok/bin"],
+            Self::Antigravity => &[".local/bin"],
+            // uv's tool directory, where both of Vibe's installers put it.
+            Self::Mistral => &[".local/bin"],
             Self::Codex | Self::Gemini => return None,
         };
-        let home = PathBuf::from(std::env::var("HOME").ok()?);
+        let home = crate::platform::home()?;
         find_bin(name, &home, install_dirs, Some(crate::env::user_path().into()))
     }
 
@@ -128,17 +165,36 @@ impl AgentKind {
             Self::Gemini => "works with a Gemini API key from Google AI Studio",
             Self::Cursor => "works with a Cursor subscription (Pro, from $20/month)",
             Self::Grok => "works with an xAI subscription (SuperGrok, from $30/month)",
+            Self::Antigravity => "works with a Google account, free or with Google AI Pro for more use",
+            Self::Mistral => "works with a Mistral account (Le Chat Pro, from $14.99/month)",
         }
+    }
+
+    /// Whether the app can sign this agent out, and so switch its account.
+    /// Antigravity's CLI has no sign-out command.
+    pub fn can_sign_out(self) -> bool {
+        !matches!(self, Self::Antigravity)
     }
 
     /// The vendor's one-line installer, for the "need another agent?" help.
     /// Only the native CLIs have one; the adapter-hosted pair arrive with the
     /// app and are never absent outside a broken dev machine.
     pub fn install_command(self) -> Option<&'static str> {
+        #[cfg(windows)]
+        return match self {
+            // PowerShell, the vendors' own Windows one-liners.
+            Self::Claude => Some("irm https://claude.ai/install.ps1 | iex"),
+            Self::Cursor => Some("irm 'https://cursor.com/install?win32=true' | iex"),
+            Self::Mistral => Some("uv tool install --python 3.14 mistral-vibe"),
+            Self::Grok | Self::Antigravity | Self::Codex | Self::Gemini => None,
+        };
+        #[cfg(not(windows))]
         match self {
             Self::Claude => Some("curl -fsSL https://claude.ai/install.sh | bash"),
             Self::Cursor => Some("curl https://cursor.com/install -fsSL | bash"),
             Self::Grok => Some("curl -fsSL https://x.ai/cli/install.sh | bash"),
+            Self::Antigravity => Some("curl -fsSL https://antigravity.google/cli/install.sh | bash"),
+            Self::Mistral => Some("curl -LsSf https://mistral.ai/vibe/install.sh | bash"),
             Self::Codex | Self::Gemini => None,
         }
     }
@@ -150,14 +206,16 @@ fn find_bin(
     install_dirs: &[&str],
     path: Option<std::ffi::OsString>,
 ) -> Option<PathBuf> {
+    // `claude.exe` on Windows, where only an .exe can be started directly.
+    let name = crate::platform::exe(name);
     for dir in install_dirs {
-        let default = home.join(dir).join(name);
+        let default = home.join(dir).join(&name);
         if default.is_file() {
             return Some(default);
         }
     }
     std::env::split_paths(&path?)
-        .map(|dir| dir.join(name))
+        .map(|dir| dir.join(&name))
         .find(|candidate| candidate.is_file())
 }
 
@@ -171,12 +229,23 @@ pub struct AgentStatus {
     installed: bool,
     /// None means the check itself failed, not signed out.
     logged_in: Option<bool>,
+    /// Who is signed in (usually an email address, or a masked API key tail),
+    /// when the agent's status command or credential store exposes it.
+    account: Option<String>,
     /// Extra detail worth showing ("max plan"), when the check provides it.
     detail: Option<String>,
+    can_sign_out: bool,
     note: &'static str,
     /// The vendor's installer command, for agents the app finds but the user
     /// installs. The rail hides uninstalled agents; the help modal uses this.
     install: Option<&'static str>,
+}
+
+#[derive(Default, PartialEq, Eq, Debug)]
+struct AuthCheck {
+    logged_in: Option<bool>,
+    account: Option<String>,
+    detail: Option<String>,
 }
 
 #[tauri::command]
@@ -187,23 +256,27 @@ pub async fn agent_statuses(app: tauri::AppHandle) -> Vec<AgentStatus> {
         let launcher = launcher.clone();
         tauri::async_runtime::spawn_blocking(move || {
             let installed = launcher.adapter_available(agent);
-            let (logged_in, detail) = if installed {
+            let auth = if installed {
                 match agent {
                     AgentKind::Claude => driver_auth_status(),
-                    AgentKind::Codex => (Some(auth_file(".codex").is_file()), None),
-                    AgentKind::Gemini => (Some(gemini_api_key().is_ok()), None),
+                    AgentKind::Codex => codex_auth_status(),
+                    AgentKind::Gemini => gemini_auth_status(),
                     AgentKind::Cursor => cursor_auth_status(agent),
-                    AgentKind::Grok => (Some(auth_file(".grok").is_file()), None),
+                    AgentKind::Grok => grok_auth_status(),
+                    AgentKind::Antigravity => antigravity_auth_status(),
+                    AgentKind::Mistral => mistral_auth_status(),
                 }
             } else {
-                (None, None)
+                AuthCheck::default()
             };
             AgentStatus {
                 id: agent.id(),
                 label: agent.label(),
                 installed,
-                logged_in,
-                detail,
+                logged_in: auth.logged_in,
+                account: auth.account,
+                detail: auth.detail,
+                can_sign_out: agent.can_sign_out(),
                 note: agent.subscription_note(),
                 install: agent.install_command(),
             }
@@ -216,7 +289,9 @@ pub async fn agent_statuses(app: tauri::AppHandle) -> Vec<AgentStatus> {
             label: agent.label(),
             installed: false,
             logged_in: None,
+            account: None,
             detail: None,
+            can_sign_out: agent.can_sign_out(),
             note: agent.subscription_note(),
             install: agent.install_command(),
         }));
@@ -224,31 +299,236 @@ pub async fn agent_statuses(app: tauri::AppHandle) -> Vec<AgentStatus> {
     statuses
 }
 
+fn non_empty_str(value: Option<&serde_json::Value>) -> Option<String> {
+    value
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+/// Decodes a JWT payload without verifying signatures: this only reads the
+/// local user's own display claims (such as email or plan) from their stored
+/// credential file.
+fn jwt_claims(token: &str) -> Option<serde_json::Value> {
+    use base64::Engine;
+    let payload = token.split('.').nth(1)?.trim_end_matches('=');
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Shows just the last four characters of an API key so multiple keys can be
+/// told apart without exposing anything usable.
+fn mask_api_key(key: &str) -> Option<String> {
+    let trimmed = key.trim();
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() < 8 {
+        return None;
+    }
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    Some(format!("Key …{tail}"))
+}
+
+/// Removes ANSI CSI escape sequences so colored CLI output does not bleed into
+/// parsed account names.
+fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
 /// The driver's own check: `claude auth status` exits 0 signed in and
 /// non-zero signed out, and prints JSON with `--json` on the versions that
-/// have it, which also carries the plan.
-fn driver_auth_status() -> (Option<bool>, Option<String>) {
+/// have it, which also carries the email and plan.
+fn driver_auth_status() -> AuthCheck {
     let Some(bin) = AgentKind::Claude.native_bin() else {
-        return (None, None);
+        return AuthCheck::default();
     };
     let Ok(output) = Command::new(bin)
         .args(["auth", "status", "--json"])
         .env("PATH", crate::env::user_path())
+        .no_window()
         .output() else {
-        return (None, None);
+        return AuthCheck::default();
     };
-    let parsed = serde_json::from_slice::<serde_json::Value>(&output.stdout).ok();
+    parse_claude_auth_status(&output.stdout, output.status.success())
+}
+
+fn parse_claude_auth_status(stdout: &[u8], success: bool) -> AuthCheck {
+    let parsed = serde_json::from_slice::<serde_json::Value>(stdout).ok();
     let logged_in = parsed
         .as_ref()
         .and_then(|json| json.get("loggedIn"))
         .and_then(|v| v.as_bool())
-        .unwrap_or(output.status.success());
+        .unwrap_or(success);
+    if !logged_in {
+        return AuthCheck {
+            logged_in: Some(false),
+            ..Default::default()
+        };
+    }
+    let account = parsed.as_ref().and_then(|json| {
+        non_empty_str(json.get("email"))
+            .or_else(|| non_empty_str(json.get("orgName")))
+            .or_else(|| {
+                (non_empty_str(json.get("authMethod")).as_deref() == Some("api_key"))
+                    .then(|| "API key".to_string())
+            })
+    });
     let detail = parsed
         .as_ref()
-        .and_then(|json| json.get("subscriptionType"))
-        .and_then(|v| v.as_str())
+        .and_then(|json| non_empty_str(json.get("subscriptionType")))
         .map(|plan| format!("{plan} plan"));
-    (Some(logged_in), detail.filter(|_| logged_in))
+    AuthCheck {
+        logged_in: Some(true),
+        account,
+        detail,
+    }
+}
+
+fn codex_auth_status() -> AuthCheck {
+    let path = auth_file(".codex");
+    if !path.is_file() {
+        return AuthCheck {
+            logged_in: Some(false),
+            ..Default::default()
+        };
+    }
+    let Ok(bytes) = std::fs::read(&path) else {
+        return AuthCheck {
+            logged_in: Some(true),
+            ..Default::default()
+        };
+    };
+    parse_codex_auth_file(&bytes)
+}
+
+fn parse_codex_auth_file(bytes: &[u8]) -> AuthCheck {
+    let Ok(json) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return AuthCheck {
+            logged_in: Some(true),
+            ..Default::default()
+        };
+    };
+    let tokens = json.get("tokens");
+    let claims = tokens
+        .and_then(|t| non_empty_str(t.get("id_token")))
+        .and_then(|token| jwt_claims(&token))
+        .or_else(|| {
+            tokens
+                .and_then(|t| non_empty_str(t.get("access_token")))
+                .and_then(|token| jwt_claims(&token))
+        });
+    let account = claims
+        .as_ref()
+        .and_then(|c| {
+            non_empty_str(c.get("email")).or_else(|| {
+                c.get("https://api.openai.com/profile")
+                    .and_then(|p| non_empty_str(p.get("email")))
+            })
+        })
+        .or_else(|| {
+            non_empty_str(json.get("OPENAI_API_KEY"))
+                .map(|key| mask_api_key(&key).unwrap_or_else(|| "API key".to_string()))
+        });
+    let detail = claims
+        .as_ref()
+        .and_then(|c| c.get("https://api.openai.com/auth"))
+        .and_then(|auth| non_empty_str(auth.get("chatgpt_plan_type")))
+        .map(|plan| format!("{plan} plan"));
+    AuthCheck {
+        logged_in: Some(true),
+        account,
+        detail,
+    }
+}
+
+fn gemini_auth_status() -> AuthCheck {
+    match gemini_api_key() {
+        Ok(key) => AuthCheck {
+            logged_in: Some(true),
+            account: mask_api_key(&key),
+            detail: None,
+        },
+        Err(_) => AuthCheck {
+            logged_in: Some(false),
+            ..Default::default()
+        },
+    }
+}
+
+fn grok_auth_status() -> AuthCheck {
+    let path = auth_file(".grok");
+    if !path.is_file() {
+        return AuthCheck {
+            logged_in: Some(false),
+            ..Default::default()
+        };
+    }
+    let Ok(bytes) = std::fs::read(&path) else {
+        return AuthCheck {
+            logged_in: Some(true),
+            ..Default::default()
+        };
+    };
+    parse_grok_auth_file(&bytes)
+}
+
+fn parse_grok_auth_file(bytes: &[u8]) -> AuthCheck {
+    let Ok(json) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return AuthCheck {
+            logged_in: Some(true),
+            ..Default::default()
+        };
+    };
+    let account = extract_email_from_auth_object(&json).or_else(|| {
+        json.as_object()?
+            .values()
+            .find_map(extract_email_from_auth_object)
+    });
+    AuthCheck {
+        logged_in: Some(true),
+        account,
+        detail: None,
+    }
+}
+
+fn extract_email_from_auth_object(value: &serde_json::Value) -> Option<String> {
+    let obj = value.as_object()?;
+    if let Some(email) = non_empty_str(obj.get("email")).filter(|s| s.contains('@')) {
+        return Some(email);
+    }
+    if let Some(email) = obj
+        .get("user")
+        .and_then(|u| non_empty_str(u.get("email")))
+        .filter(|s| s.contains('@'))
+    {
+        return Some(email);
+    }
+    for key in ["id_token", "access_token", "key"] {
+        if let Some(email) = non_empty_str(obj.get(key))
+            .and_then(|token| jwt_claims(&token))
+            .and_then(|claims| non_empty_str(claims.get("email")))
+            .filter(|s| s.contains('@'))
+        {
+            return Some(email);
+        }
+    }
+    None
 }
 
 /// Codex and Grok keep no status subcommand worth trusting, but both write
@@ -262,13 +542,25 @@ fn auth_file(dir: &str) -> PathBuf {
     } else {
         None
     };
-    home.unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(dir))
+    home.unwrap_or_else(|| crate::platform::home().unwrap_or_default().join(dir))
         .join("auth.json")
 }
 
 const GEMINI_KEYCHAIN_SERVICE: &str = "dev.nurb.desktop.gemini-api-key";
 const GEMINI_KEYCHAIN_ACCOUNT: &str = "gemini";
 
+/// The key's name in the Keychain or Credential Manager. A debug run against a
+/// scratch data dir keeps a key of its own, so trying Replace or Remove there
+/// never touches the developer's real one. Never compiled into release builds.
+fn gemini_service() -> String {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("NURB_DESKTOP_DATA").is_some() {
+        return format!("{GEMINI_KEYCHAIN_SERVICE}.scratch");
+    }
+    GEMINI_KEYCHAIN_SERVICE.to_string()
+}
+
+#[cfg(not(windows))]
 pub(crate) fn gemini_api_key() -> Result<String, String> {
     let output = Command::new("/usr/bin/security")
         .args([
@@ -276,7 +568,7 @@ pub(crate) fn gemini_api_key() -> Result<String, String> {
             "-a",
             GEMINI_KEYCHAIN_ACCOUNT,
             "-s",
-            GEMINI_KEYCHAIN_SERVICE,
+            &gemini_service(),
             "-w",
         ])
         .output()
@@ -295,10 +587,12 @@ pub(crate) fn gemini_api_key() -> Result<String, String> {
     }
 }
 
+#[cfg(not(windows))]
 fn save_gemini_api_key(key: &str) -> Result<(), String> {
     let key = security_interactive_argument(key)?;
+    let service = gemini_service();
     let command = format!(
-        "add-generic-password -a \"{GEMINI_KEYCHAIN_ACCOUNT}\" -s \"{GEMINI_KEYCHAIN_SERVICE}\" -w {key} -U\n"
+        "add-generic-password -a \"{GEMINI_KEYCHAIN_ACCOUNT}\" -s \"{service}\" -w {key} -U\n"
     );
     let mut child = Command::new("/usr/bin/security")
         .arg("-i")
@@ -320,6 +614,29 @@ fn save_gemini_api_key(key: &str) -> Result<(), String> {
         .ok_or_else(|| "macOS Keychain did not save the Gemini API key".into())
 }
 
+#[cfg(not(windows))]
+fn delete_gemini_api_key() -> Result<(), String> {
+    let status = Command::new("/usr/bin/security")
+        .args([
+            "delete-generic-password",
+            "-a",
+            GEMINI_KEYCHAIN_ACCOUNT,
+            "-s",
+            &gemini_service(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|error| format!("could not remove the Gemini API key: {error}"))?;
+    // 44 is errSecItemNotFound: already gone, which is what was asked.
+    if status.success() || status.code() == Some(44) {
+        Ok(())
+    } else {
+        Err("macOS Keychain did not remove the Gemini API key".into())
+    }
+}
+
+#[cfg(not(windows))]
 fn security_interactive_argument(value: &str) -> Result<String, String> {
     if value.contains(['\r', '\n']) {
         return Err("Gemini API key contains an invalid line break".into());
@@ -330,27 +647,245 @@ fn security_interactive_argument(value: &str) -> Result<String, String> {
     ))
 }
 
-/// `cursor-agent status` prints "Not logged in" signed out and account details
+/// The secret of one of this user's generic credentials in Credential
+/// Manager, or None when there is no credential of that name.
+#[cfg(windows)]
+fn generic_credential(name: &str) -> Option<Vec<u8>> {
+    use crate::platform::windows::wide;
+    use windows_sys::Win32::Security::Credentials::{CredFree, CredReadW, CREDENTIALW, CRED_TYPE_GENERIC};
+    let target = wide(std::ffi::OsStr::new(name));
+    let mut credential: *mut CREDENTIALW = std::ptr::null_mut();
+    if unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut credential) } == 0 {
+        return None;
+    }
+    Some(unsafe {
+        let blob = &*credential;
+        let bytes = if blob.CredentialBlob.is_null() {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(blob.CredentialBlob, blob.CredentialBlobSize as usize).to_vec()
+        };
+        CredFree(credential.cast());
+        bytes
+    })
+}
+
+/// Windows keeps the key in Credential Manager, its Keychain: a generic
+/// credential under the same service name, readable only by this user.
+#[cfg(windows)]
+pub(crate) fn gemini_api_key() -> Result<String, String> {
+    let bytes = generic_credential(&gemini_service()).ok_or("Gemini API key not found")?;
+    let key = String::from_utf8(bytes)
+        .map_err(|_| "the Gemini API key is not valid text".to_string())?
+        .trim()
+        .to_string();
+    if key.is_empty() {
+        Err("Gemini API key is empty".into())
+    } else {
+        Ok(key)
+    }
+}
+
+#[cfg(windows)]
+fn save_gemini_api_key(key: &str) -> Result<(), String> {
+    use crate::platform::windows::wide;
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::Security::Credentials::{
+        CredWriteW, CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC,
+    };
+    let mut target = wide(std::ffi::OsStr::new(&gemini_service()));
+    let mut account = wide(std::ffi::OsStr::new(GEMINI_KEYCHAIN_ACCOUNT));
+    let blob = key.as_bytes();
+    let credential = CREDENTIALW {
+        Flags: 0,
+        Type: CRED_TYPE_GENERIC,
+        TargetName: target.as_mut_ptr(),
+        Comment: std::ptr::null_mut(),
+        LastWritten: FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        },
+        CredentialBlobSize: blob.len() as u32,
+        CredentialBlob: blob.as_ptr().cast_mut(),
+        Persist: CRED_PERSIST_LOCAL_MACHINE,
+        AttributeCount: 0,
+        Attributes: std::ptr::null_mut(),
+        TargetAlias: std::ptr::null_mut(),
+        UserName: account.as_mut_ptr(),
+    };
+    if unsafe { CredWriteW(&credential, 0) } == 0 {
+        return Err(format!(
+            "Windows Credential Manager did not save the Gemini API key: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn delete_gemini_api_key() -> Result<(), String> {
+    use crate::platform::windows::wide;
+    use windows_sys::Win32::Foundation::ERROR_NOT_FOUND;
+    use windows_sys::Win32::Security::Credentials::{CredDeleteW, CRED_TYPE_GENERIC};
+    let target = wide(std::ffi::OsStr::new(&gemini_service()));
+    if unsafe { CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) } == 0 {
+        let error = std::io::Error::last_os_error();
+        // Already gone, which is what was asked.
+        if error.raw_os_error() != Some(ERROR_NOT_FOUND as i32) {
+            return Err(format!(
+                "Windows Credential Manager did not remove the Gemini API key: {error}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `cursor-agent status` prints "Not logged in" signed out and "Logged in as <email>"
 /// signed in, with no JSON form, so the text is the signal and anything
 /// unrecognizable is honestly unknown rather than guessed.
-fn cursor_auth_status(kind: AgentKind) -> (Option<bool>, Option<String>) {
+fn cursor_auth_status(kind: AgentKind) -> AuthCheck {
     let Some(bin) = kind.native_bin() else {
-        return (None, None);
+        return AuthCheck::default();
     };
     let Ok(output) = Command::new(bin)
         .arg("status")
         .env("PATH", crate::env::user_path())
+        .no_window()
         .output() else {
-        return (None, None);
+        return AuthCheck::default();
     };
     let text = String::from_utf8_lossy(&output.stdout);
-    if text.contains("Not logged in") {
-        (Some(false), None)
-    } else if output.status.success() && !text.trim().is_empty() {
-        (Some(true), None)
-    } else {
-        (None, None)
+    parse_cursor_auth_status(&text, output.status.success())
+}
+
+fn parse_cursor_auth_status(stdout: &str, success: bool) -> AuthCheck {
+    let cleaned = strip_ansi(stdout);
+    if cleaned.contains("Not logged in") {
+        return AuthCheck {
+            logged_in: Some(false),
+            ..Default::default()
+        };
     }
+    if success && !cleaned.trim().is_empty() {
+        let lower = cleaned.to_ascii_lowercase();
+        let needle = "logged in as ";
+        let account = lower.find(needle).and_then(|pos| {
+            let rest = cleaned[pos + needle.len()..].trim_start();
+            let token = rest
+                .split_whitespace()
+                .next()?
+                .trim_end_matches(['.', ',', ';', ':']);
+            (!token.is_empty()).then(|| token.to_string())
+        });
+        AuthCheck {
+            logged_in: Some(true),
+            account,
+            detail: None,
+        }
+    } else {
+        AuthCheck::default()
+    }
+}
+
+/// Antigravity keeps its sign-in in the Keychain and has no status command,
+/// but `agy models` exits 0 signed in and asks you to sign in otherwise.
+fn antigravity_auth_status() -> AuthCheck {
+    let Some(bin) = AgentKind::Antigravity.native_bin() else {
+        return AuthCheck::default();
+    };
+    let Ok(output) = Command::new(bin)
+        .arg("models")
+        .env("PATH", crate::env::user_path())
+        .stdin(Stdio::null())
+        .output() else {
+        return AuthCheck::default();
+    };
+    let text = String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
+    if output.status.success() {
+        AuthCheck {
+            logged_in: Some(true),
+            ..Default::default()
+        }
+    } else if text.contains("sign in") {
+        AuthCheck {
+            logged_in: Some(false),
+            ..Default::default()
+        }
+    } else {
+        AuthCheck::default()
+    }
+}
+
+/// Where Vibe keeps its key: the OS keyring under this service, with the
+/// key's variable name as the account. The second is an older name.
+const VIBE_KEYRING_SERVICES: [&str; 2] = ["ai.mistral.vibe", "vibe"];
+const VIBE_KEY_VARIABLE: &str = "MISTRAL_API_KEY";
+
+/// Vibe's browser sign-in stores an API key in the keyring, or in its own
+/// .env when there is none. It has no status command, and asking vibe-acp
+/// costs seconds of Python startup, so the stores are read directly.
+fn mistral_auth_status() -> AuthCheck {
+    let signed_in = |yes: bool| AuthCheck {
+        logged_in: Some(yes),
+        ..Default::default()
+    };
+    if vibe_env_has_key() || vibe_keyring_has_key() == Some(true) {
+        return signed_in(true);
+    }
+    match vibe_keyring_has_key() {
+        Some(false) => signed_in(false),
+        // A Linux keyring this cannot read: say nothing rather than "signed out".
+        _ => AuthCheck::default(),
+    }
+}
+
+fn vibe_env_has_key() -> bool {
+    let home = std::env::var_os("VIBE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| crate::platform::home().map(|home| home.join(".vibe")));
+    let Some(text) = home.and_then(|home| std::fs::read_to_string(home.join(".env")).ok()) else {
+        return false;
+    };
+    vibe_env_key(&text)
+}
+
+/// Whether a dotenv file sets the Mistral key to something.
+fn vibe_env_key(text: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.trim().trim_start_matches("export ").trim_start();
+        line.strip_prefix(VIBE_KEY_VARIABLE)
+            .and_then(|rest| rest.trim_start().strip_prefix('='))
+            .is_some_and(|value| !value.trim().trim_matches(['"', '\'']).is_empty())
+    })
+}
+
+#[cfg(windows)]
+fn vibe_keyring_has_key() -> Option<bool> {
+    // Python's keyring names the credential after the service, or after
+    // account@service when another account already holds that name.
+    Some(VIBE_KEYRING_SERVICES.iter().any(|service| {
+        [service.to_string(), format!("{VIBE_KEY_VARIABLE}@{service}")]
+            .iter()
+            .any(|target| generic_credential(target).is_some_and(|blob| !blob.is_empty()))
+    }))
+}
+
+#[cfg(target_os = "macos")]
+fn vibe_keyring_has_key() -> Option<bool> {
+    // Without -w the item is only looked up, never read, so no Keychain prompt.
+    Some(VIBE_KEYRING_SERVICES.iter().any(|service| {
+        Command::new("/usr/bin/security")
+            .args(["find-generic-password", "-a", VIBE_KEY_VARIABLE, "-s", service])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn vibe_keyring_has_key() -> Option<bool> {
+    None
 }
 
 /// Login children still running at app exit, killed by process group like
@@ -364,9 +899,7 @@ impl Logins {
 
     pub fn shutdown(&self) {
         for pgid in self.0.lock().unwrap().drain(..) {
-            unsafe {
-                libc::killpg(pgid, libc::SIGTERM);
-            }
+            crate::platform::killpg(pgid, crate::platform::SIGTERM);
         }
     }
 }
@@ -383,17 +916,28 @@ pub async fn agent_login(
 ) -> Result<(), String> {
     use tauri::Manager;
     let kind = AgentKind::parse(&agent)?;
-    // The driver never touches credentials: the CLI owns its own sign-in, and
-    // it is already installed on this Mac.
-    if kind == AgentKind::Claude {
-        return Err("Sign in from a terminal: run claude auth login, then come back.".into());
-    }
     if kind == AgentKind::Gemini {
         let key = api_key
             .filter(|key| !key.trim().is_empty())
             .ok_or("Enter a Gemini API key from Google AI Studio.")?;
-        crate::acp::authenticate(app, kind, "gemini-api-key", Some(&key)).await?;
-        return save_gemini_api_key(&key);
+        let replacing = gemini_api_key().is_ok();
+        crate::acp::authenticate(app.clone(), kind, "gemini-api-key", Some(&key)).await?;
+        save_gemini_api_key(&key)?;
+        // A running Gemini was handed the old key when it started.
+        if replacing {
+            end_chats(&app, kind, "Gemini has a new key, so this chat ended. Send a message to start a fresh one.");
+        }
+        return Ok(());
+    }
+    // agy has no login subcommand; its ACP `authenticate` opens Google's
+    // sign-in in the browser and answers once it lands in the Keychain.
+    if kind == AgentKind::Antigravity {
+        return crate::acp::authenticate(app, kind, "oauth-personal", None).await;
+    }
+    // Vibe's `--setup` is a terminal screen, so its ACP `authenticate` runs
+    // the same browser sign-in and answers once the key is stored.
+    if kind == AgentKind::Mistral {
+        return crate::acp::authenticate(app, kind, "browser-auth", None).await;
     }
     let launcher = app.state::<crate::env::Launcher>();
     let (program, mut args) = launcher.adapter(kind);
@@ -406,19 +950,23 @@ pub async fn agent_login(
     // same CLI on PATH itself, which is why this only ever broke the shipped
     // app.)
     let codex_cli = match kind {
-        AgentKind::Codex => launcher.paths().map(crate::env::Paths::codex_cli),
+        AgentKind::Codex => launcher.paths().map(crate::env::Paths::codex_exe),
         _ => None,
     };
     match kind {
         AgentKind::Codex => args.push("login".into()),
+        // The driver still never touches credentials: this is Claude's own
+        // sign-in, which opens the browser itself and waits for it without a
+        // terminal, writing the same store the user's terminal reads.
+        AgentKind::Claude => args = vec!["auth".into(), "login".into()],
         // Native CLIs: drop the ACP args the launcher put on, login is its
         // own subcommand.
         AgentKind::Cursor | AgentKind::Grok => args = vec!["login".into()],
-        AgentKind::Gemini | AgentKind::Claude => unreachable!(),
+        AgentKind::Gemini | AgentKind::Antigravity | AgentKind::Mistral => unreachable!(),
     }
     let (pgid_tx, pgid_rx) = std::sync::mpsc::channel::<i32>();
     let done = tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
-        use std::os::unix::process::CommandExt;
+        use crate::platform::OwnGroup;
         let mut command = Command::new(program);
         if let Some(path) = adapter_path {
             command.env("PATH", path);
@@ -431,7 +979,7 @@ pub async fn agent_login(
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
-            .process_group(0)
+            .own_group()
             .spawn()
             .map_err(|e| format!("could not start the sign-in: {e}"))?;
         let pgid = child.id() as i32;
@@ -455,12 +1003,99 @@ pub async fn agent_login(
         Ok(joined) => joined.map_err(|e| e.to_string())?,
         Err(_) => {
             if let Ok(pgid) = pgid_rx.try_recv() {
-                unsafe {
-                    libc::killpg(pgid, libc::SIGTERM);
-                }
+                crate::platform::killpg(pgid, crate::platform::SIGTERM);
             }
             Err("The sign-in timed out. Try again.".into())
         }
+    }
+}
+
+/// Signs an agent out through its own CLI, so its store and any terminal
+/// install agree: the sign-in is shared, and so is the sign-out. Gemini's key
+/// is the app's own, so it is removed here.
+#[tauri::command]
+pub async fn agent_logout(app: tauri::AppHandle, agent: String) -> Result<(), String> {
+    use tauri::Manager;
+    let kind = AgentKind::parse(&agent)?;
+    // A running agent keeps the account it started with, so its idle
+    // conversations let go of their processes first; refused mid-turn.
+    app.state::<crate::turns::Turns>().let_go_of(kind.id())?;
+    if kind == AgentKind::Gemini {
+        delete_gemini_api_key()?;
+    } else if kind == AgentKind::Mistral {
+        // Vibe has no sign-out command, only its ACP extension.
+        crate::acp::extension(app.clone(), kind, "_auth/signOut").await?;
+    } else {
+        let launcher = app.state::<crate::env::Launcher>().inner().clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let output = logout_command(&launcher, kind)?
+                .stdin(Stdio::null())
+                .no_window()
+                .output()
+                .map_err(|e| format!("could not start the sign-out: {e}"))?;
+            if output.status.success() {
+                Ok(())
+            } else {
+                Err(format!("{} did not sign out. Try again.", kind.label()))
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+    }
+    end_chats(
+        &app,
+        kind,
+        &format!("{} was signed out, so this chat ended. Send a message to start a fresh one.", kind.label()),
+    );
+    Ok(())
+}
+
+/// Ends the agent's open chats, which keep the sign-in or key they started
+/// with until their process does.
+fn end_chats(app: &tauri::AppHandle, kind: AgentKind, why: &str) {
+    use tauri::Manager;
+    if kind == AgentKind::Claude {
+        app.state::<crate::claude::Drivers>().end_all();
+    } else {
+        app.state::<crate::acp::Chats>().end_agent(kind, why);
+    }
+}
+
+fn logout_command(launcher: &crate::env::Launcher, kind: AgentKind) -> Result<Command, String> {
+    match kind {
+        AgentKind::Claude | AgentKind::Cursor | AgentKind::Grok => {
+            let bin = kind
+                .native_bin()
+                .ok_or_else(|| format!("{} is not on this computer.", kind.label()))?;
+            let mut command = Command::new(bin);
+            if kind == AgentKind::Claude {
+                command.args(["auth", "logout"]);
+            } else {
+                command.arg("logout");
+            }
+            command.env("PATH", crate::env::user_path());
+            Ok(command)
+        }
+        AgentKind::Codex => match launcher.paths() {
+            Some(paths) => {
+                let mut command = Command::new(paths.codex_exe());
+                command.arg("logout");
+                if let Some(path) = launcher.adapter_path() {
+                    command.env("PATH", path);
+                }
+                Ok(command)
+            }
+            // A checkout runs the adapter through npx, which carries the same
+            // CLI the provisioned app bundles.
+            None => {
+                let mut command = Command::new(if cfg!(windows) { "npx.cmd" } else { "npx" });
+                command.args(["-y", "-p", kind.adapter().expect("adapter-hosted"), "codex", "logout"]);
+                Ok(command)
+            }
+        },
+        // agy has no sign-out command, and its stored sign-in is its own business.
+        AgentKind::Antigravity => Err("nurb can't sign out of Antigravity yet.".into()),
+        AgentKind::Gemini | AgentKind::Mistral => unreachable!(),
     }
 }
 
@@ -468,6 +1103,32 @@ pub async fn agent_login(
 mod tests {
     use super::AgentKind;
 
+    #[test]
+    fn a_vibe_env_file_counts_only_when_it_sets_the_key() {
+        assert!(super::vibe_env_key("MISTRAL_API_KEY=abc123\n"));
+        assert!(super::vibe_env_key("# keys\nexport MISTRAL_API_KEY = \"abc\"\n"));
+        assert!(!super::vibe_env_key("MISTRAL_API_KEY=\n"));
+        assert!(!super::vibe_env_key("MISTRAL_API_KEY=''\n"));
+        assert!(!super::vibe_env_key("OTHER_MISTRAL_API_KEY=abc\n"));
+        assert!(!super::vibe_env_key("MISTRAL_API_KEY_OLD=abc\n"));
+    }
+
+    #[test]
+    fn mistral_is_found_as_vibe_acp() {
+        assert_eq!(AgentKind::parse("mistral"), Ok(AgentKind::Mistral));
+        assert_eq!(AgentKind::Mistral.native_command(), Some(("vibe-acp", &[] as &[&str])));
+        assert!(AgentKind::Mistral.adapter().is_none());
+        assert!(AgentKind::Mistral.install_command().is_some());
+    }
+
+    #[test]
+    fn only_antigravity_cannot_be_signed_out_from_the_app() {
+        for kind in super::ALL {
+            assert_eq!(kind.can_sign_out(), kind != AgentKind::Antigravity, "{kind:?}");
+        }
+    }
+
+    #[cfg(not(windows))]
     #[test]
     fn keychain_input_quotes_the_key_as_one_interactive_argument() {
         assert_eq!(
@@ -521,14 +1182,15 @@ mod tests {
         let home = std::env::temp_dir().join(format!("nurb-cursor-bin-{}", std::process::id()));
         let bin = home.join(".local/bin");
         std::fs::create_dir_all(&bin).unwrap();
-        std::fs::write(bin.join("agent"), b"").unwrap();
+        let exe = crate::platform::exe;
+        std::fs::write(bin.join(exe("agent")), b"").unwrap();
         let (name, _) = AgentKind::Cursor.native_command().unwrap();
         assert_eq!(super::find_bin(name, &home, &[".local/bin"], None), None);
 
-        std::fs::write(bin.join("cursor-agent"), b"").unwrap();
+        std::fs::write(bin.join(exe("cursor-agent")), b"").unwrap();
         assert_eq!(
             super::find_bin(name, &home, &[".local/bin"], None),
-            Some(bin.join("cursor-agent"))
+            Some(bin.join(exe("cursor-agent")))
         );
         std::fs::remove_dir_all(home).unwrap();
     }
@@ -541,11 +1203,12 @@ mod tests {
         let (home, brew) = (root.join("home"), root.join("homebrew/bin"));
         std::fs::create_dir_all(&home).unwrap();
         std::fs::create_dir_all(&brew).unwrap();
-        std::fs::write(brew.join("claude"), b"").unwrap();
-        let path = format!("/usr/bin:{}", brew.display());
+        let claude = crate::platform::exe("claude");
+        std::fs::write(brew.join(&claude), b"").unwrap();
+        let path = std::env::join_paths([std::path::PathBuf::from("/usr/bin"), brew.clone()]).unwrap();
         assert_eq!(
-            super::find_bin("claude", &home, &[".local/bin", ".claude/local"], Some(path.into())),
-            Some(brew.join("claude"))
+            super::find_bin("claude", &home, &[".local/bin", ".claude/local"], Some(path)),
+            Some(brew.join(&claude))
         );
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -560,5 +1223,138 @@ mod tests {
             serde_json::from_str(include_str!("../../adapter-runtime/package-lock.json")).unwrap();
         let codex = &lock["packages"]["node_modules/@openai/codex"];
         assert!(codex["bin"]["codex"].is_string(), "no codex bin: {codex}");
+    }
+
+    fn fake_jwt(claims: serde_json::Value) -> String {
+        use base64::Engine;
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256"}"#);
+        let payload =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string().as_bytes());
+        format!("{header}.{payload}.sig")
+    }
+
+    #[test]
+    fn claude_auth_status_surfaces_email_and_plan_only_when_signed_in() {
+        let signed_in = br#"{"loggedIn":true,"email":"maker@example.com","subscriptionType":"max"}"#;
+        assert_eq!(
+            super::parse_claude_auth_status(signed_in, true),
+            super::AuthCheck {
+                logged_in: Some(true),
+                account: Some("maker@example.com".into()),
+                detail: Some("max plan".into()),
+            }
+        );
+
+        let signed_out = br#"{"loggedIn":false,"email":"stale@example.com","subscriptionType":"pro"}"#;
+        assert_eq!(
+            super::parse_claude_auth_status(signed_out, false),
+            super::AuthCheck {
+                logged_in: Some(false),
+                account: None,
+                detail: None,
+            }
+        );
+
+        let api_key = br#"{"loggedIn":true,"authMethod":"api_key"}"#;
+        assert_eq!(
+            super::parse_claude_auth_status(api_key, true),
+            super::AuthCheck {
+                logged_in: Some(true),
+                account: Some("API key".into()),
+                detail: None,
+            }
+        );
+    }
+
+    #[test]
+    fn codex_auth_file_reads_jwt_email_and_plan_or_masked_api_key() {
+        let id_token = fake_jwt(serde_json::json!({
+            "email": "codex@example.com",
+            "https://api.openai.com/auth": { "chatgpt_plan_type": "pro" }
+        }));
+        let oauth = serde_json::json!({
+            "OPENAI_API_KEY": null,
+            "tokens": { "id_token": id_token }
+        });
+        assert_eq!(
+            super::parse_codex_auth_file(oauth.to_string().as_bytes()),
+            super::AuthCheck {
+                logged_in: Some(true),
+                account: Some("codex@example.com".into()),
+                detail: Some("pro plan".into()),
+            }
+        );
+
+        let api_key = serde_json::json!({ "OPENAI_API_KEY": "sk-proj-examplekey9876" });
+        assert_eq!(
+            super::parse_codex_auth_file(api_key.to_string().as_bytes()),
+            super::AuthCheck {
+                logged_in: Some(true),
+                account: Some("Key …9876".into()),
+                detail: None,
+            }
+        );
+    }
+
+    #[test]
+    fn cursor_auth_status_strips_ansi_and_extracts_account() {
+        assert_eq!(
+            super::parse_cursor_auth_status("\x1b[32m✓\x1b[0m Logged in as maker@example.com\n", true),
+            super::AuthCheck {
+                logged_in: Some(true),
+                account: Some("maker@example.com".into()),
+                detail: None,
+            }
+        );
+        assert_eq!(
+            super::parse_cursor_auth_status("Not logged in\n", false),
+            super::AuthCheck {
+                logged_in: Some(false),
+                account: None,
+                detail: None,
+            }
+        );
+        assert_eq!(
+            super::parse_cursor_auth_status("Authenticated\n", true),
+            super::AuthCheck {
+                logged_in: Some(true),
+                account: None,
+                detail: None,
+            }
+        );
+    }
+
+    #[test]
+    fn grok_auth_file_extracts_email_from_nested_provider_entry_or_jwt() {
+        let direct = serde_json::json!({
+            "https://accounts.x.ai/sign-in": { "email": "grok@example.com", "key": "opaque" }
+        });
+        assert_eq!(
+            super::parse_grok_auth_file(direct.to_string().as_bytes()),
+            super::AuthCheck {
+                logged_in: Some(true),
+                account: Some("grok@example.com".into()),
+                detail: None,
+            }
+        );
+
+        let jwt = fake_jwt(serde_json::json!({ "email": "oidc@example.com" }));
+        let nested_jwt = serde_json::json!({
+            "https://accounts.x.ai/sign-in": { "id_token": jwt }
+        });
+        assert_eq!(
+            super::parse_grok_auth_file(nested_jwt.to_string().as_bytes()),
+            super::AuthCheck {
+                logged_in: Some(true),
+                account: Some("oidc@example.com".into()),
+                detail: None,
+            }
+        );
+    }
+
+    #[test]
+    fn mask_api_key_keeps_only_the_tail_and_skips_short_keys() {
+        assert_eq!(super::mask_api_key("AIzaSyDummyKeyValue4x9Q"), Some("Key …4x9Q".into()));
+        assert_eq!(super::mask_api_key("short"), None);
     }
 }

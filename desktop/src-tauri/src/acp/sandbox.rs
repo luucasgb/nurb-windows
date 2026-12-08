@@ -13,12 +13,50 @@
 //! temp and cache trees macOS assigns, and the state directories of the
 //! agents the app ships. If a future change wants a user-typed path or a
 //! setting here, it is the wrong change.
+//!
+//! Windows enforces the same contract with a write-restricted token instead
+//! of Seatbelt; see sandbox/windows.rs. Everything below is the macOS side.
 
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub(crate) use windows::{exec_from_args, wrap};
+
+use crate::agents::AgentKind;
+
+/// Whether the agent runs under the OS sandbox. Everything does except Vibe
+/// on Windows: Python 3.12.4+ gives each folder Vibe makes with mode 0o700 a
+/// protected owner-only ACL, which no write-restricted token can pass, so
+/// Vibe locks itself out of its own state. Out of the sandbox, its requests
+/// are no longer answered yes for it (see `policy::answer`).
+pub(crate) fn confines(kind: AgentKind) -> bool {
+    !(cfg!(windows) && kind == AgentKind::Mistral)
+}
+
+/// `wrap` for one agent's process, or the helper's unrestricted mode for an
+/// agent the sandbox does not confine.
+pub(crate) fn wrap_agent(
+    kind: AgentKind,
+    program: String,
+    args: Vec<String>,
+    project: &std::path::Path,
+    engine_root: &std::path::Path,
+) -> (String, Vec<String>) {
+    #[cfg(windows)]
+    if !confines(kind) {
+        return windows::wrap_unrestricted(program, args);
+    }
+    let _ = kind;
+    wrap(program, args, project, engine_root)
+}
+
+#[cfg(not(windows))]
 use std::path::{Path, PathBuf};
 
 /// Wrap an adapter invocation in `sandbox-exec`. sandbox-exec applies the
 /// profile and execs the target in place, so the child pid, process group,
 /// and kill semantics the caller relies on are unchanged.
+#[cfg(not(windows))]
 pub(crate) fn wrap(
     program: String,
     args: Vec<String>,
@@ -33,6 +71,7 @@ pub(crate) fn wrap(
 /// The Seatbelt profile. Later rules win, so: allow everything, deny all
 /// writes, re-allow the app-derived writable roots, then shut the folders
 /// macOS guards with a permission prompt and re-open the roots the agent works in.
+#[cfg(not(windows))]
 fn profile(project: &Path, engine_root: &Path) -> String {
     let mut rules = String::new();
     let mut readable = String::new();
@@ -49,10 +88,10 @@ fn profile(project: &Path, engine_root: &Path) -> String {
     }
     if let Some(home) = home() {
         // The agents' own state (`~/.claude` and the `~/.claude.json` family,
-        // `~/.codex`, `~/.gemini`, `~/.cursor`, `~/.grok`): one prefix rule per agent
+        // `~/.codex`, `~/.gemini`, `~/.cursor`, `~/.grok`, `~/.vibe`): one prefix rule per agent
         // home, so session files, config, and their temp-file variants are
         // all covered without enumerating filenames.
-        for dot in [".claude", ".codex", ".gemini", ".cursor", ".grok"] {
+        for dot in [".claude", ".codex", ".gemini", ".cursor", ".grok", ".vibe"] {
             rules.push_str(&format!(
                 "  (regex #\"^{}/\\{dot}\")\n",
                 regex_escaped(&home.display().to_string())
@@ -66,6 +105,7 @@ fn profile(project: &Path, engine_root: &Path) -> String {
          (allow file-write*\n\
          \x20 (literal \"/dev/null\")\n\
          \x20 (literal \"/dev/tty\")\n\
+         \x20 (literal \"/dev/ptmx\")\n\
          \x20 (literal \"/dev/dtracehelper\")\n\
          \x20 (regex #\"^/dev/ttys[0-9]\")\n\
          \x20 (subpath \"/private/tmp\")\n\
@@ -82,6 +122,7 @@ fn profile(project: &Path, engine_root: &Path) -> String {
 /// off one prompt per folder in nurb's name. Its project and attachments come
 /// from the app, so it never needs these, and a refused read lands in its own
 /// transcript instead of a dialog.
+#[cfg(not(windows))]
 fn private_folders() -> Vec<PathBuf> {
     let mut folders = vec![PathBuf::from("/Volumes")];
     if let Some(home) = home() {
@@ -94,6 +135,7 @@ fn private_folders() -> Vec<PathBuf> {
 
 /// The .app the running binary lives in. Opened straight from the mounted DMG it
 /// sits under /Volumes, and the adapters it bundles still have to be readable.
+#[cfg(not(windows))]
 fn app_bundle() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
     exe.ancestors()
@@ -106,6 +148,7 @@ fn app_bundle() -> Option<PathBuf> {
 /// Roots that do not exist are skipped: a rule for a missing path is dead
 /// weight, and everything here is created by macOS or the app before an
 /// adapter ever spawns.
+#[cfg(not(windows))]
 fn writable_roots(project: &Path, engine_root: &Path) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     let mut push = |path: PathBuf| {
@@ -139,6 +182,7 @@ fn writable_roots(project: &Path, engine_root: &Path) -> Vec<PathBuf> {
     roots
 }
 
+#[cfg(not(windows))]
 fn home() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }
@@ -146,6 +190,7 @@ fn home() -> Option<PathBuf> {
 /// A Seatbelt string literal: double-quoted, with quotes and backslashes
 /// escaped ("Banana Holder" is a normal project name; quotes would be
 /// pathological but must not break out of the string).
+#[cfg(not(windows))]
 fn quoted(path: &Path) -> String {
     let escaped = path
         .display()
@@ -156,6 +201,7 @@ fn quoted(path: &Path) -> String {
 }
 
 /// A path made safe for use inside a Seatbelt regex literal.
+#[cfg(not(windows))]
 fn regex_escaped(path: &str) -> String {
     let mut out = String::new();
     for c in path.chars() {
@@ -167,7 +213,7 @@ fn regex_escaped(path: &str) -> String {
     out
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(windows)))]
 mod tests {
     use super::*;
     use std::process::Command;
@@ -210,8 +256,10 @@ mod tests {
         // Inside the project: allowed. The user's own dotfiles: refused.
         assert!(sh(&profile, &format!("echo hi > '{}/part.py'", project.display())));
         assert!(!sh(&profile, "echo hacked >> \"$HOME/nurb-sbx-canary\" && rm \"$HOME/nurb-sbx-canary\""));
+        // Agents that run commands in a terminal (Antigravity) open one through /dev/ptmx.
+        assert!(sh(&profile, "python3 -c 'import os; os.openpty()'"));
         // Agent state under each agent home writes fine (created and removed).
-        for dot in [".claude", ".codex", ".gemini", ".cursor", ".grok"] {
+        for dot in [".claude", ".codex", ".gemini", ".cursor", ".grok", ".vibe"] {
             let existed = home().map(|h| h.join(dot).exists()).unwrap_or(false);
             assert!(sh(
                 &profile,

@@ -12,14 +12,14 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
-use tauri::ipc::Channel;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin};
 use tokio::sync::oneshot;
 
-use crate::acp::events::{capped, mirror, ChatEvent};
+use crate::acp::events::{capped, ChatEvent, Sink};
 use crate::acp::sandbox;
 use crate::agents::AgentKind;
+use crate::platform::{NoWindow, OwnGroup};
 use crate::prefs::{ConfigChoice, ConfigRow, PrefStore};
 
 /// The oldest CLI whose print mode waits for its MCP servers before the first
@@ -99,7 +99,7 @@ impl Drivers {
 
     pub(crate) fn remove(&self, session_id: &str) {
         if let Some(session) = self.sessions.lock().unwrap().remove(session_id) {
-            session.signal(libc::SIGTERM);
+            session.signal(crate::platform::SIGTERM);
         }
     }
 
@@ -107,20 +107,26 @@ impl Drivers {
     /// teardown may never run.
     pub fn shutdown(&self) {
         for session in std::mem::take(&mut *self.sessions.lock().unwrap()).values() {
-            session.signal(libc::SIGTERM);
+            session.signal(crate::platform::SIGTERM);
+        }
+    }
+
+    /// Ends every running Claude child after a sign-out, which a running child
+    /// never notices. It ends as a stop does: the column says so and resumes
+    /// the conversation, signed in as whoever is signed in by then, on its
+    /// next message.
+    pub(crate) fn end_all(&self) {
+        for session in self.sessions.lock().unwrap().values() {
+            session.stopped.store(true, Ordering::SeqCst);
+            session.signal(crate::platform::SIGTERM);
         }
     }
 }
 
 impl Session {
     fn signal(&self, signal: i32) {
-        // A pgid of 0 would be the app's own group.
-        let pgid = self.pgid.load(Ordering::SeqCst);
-        if pgid > 0 {
-            unsafe {
-                libc::killpg(pgid, signal);
-            }
-        }
+        // A pgid of 0 would be the app's own group; killpg refuses it.
+        crate::platform::killpg(self.pgid.load(Ordering::SeqCst), signal);
     }
 
     /// One user turn: the prompt goes in as a single stream-json line, and the
@@ -140,7 +146,11 @@ impl Session {
         });
         {
             let mut pipe = self.pipe.lock().await;
-            pipe.write(&line).await?;
+            if let Err(error) = pipe.write(&line).await {
+                // Nobody will answer it, and a turn left waiting refuses every later one.
+                self.turn.lock().unwrap().take();
+                return Err(error);
+            }
             pipe.unanswered = Some(line);
         }
         wait.await
@@ -163,7 +173,7 @@ impl Session {
     /// The session itself survives on disk and the next message resumes it.
     pub(crate) fn cancel(&self) {
         self.stopped.store(true, Ordering::SeqCst);
-        self.signal(libc::SIGINT);
+        self.signal(crate::platform::SIGINT);
     }
 }
 
@@ -231,6 +241,10 @@ pub(crate) fn user_content(
     for path in attachments {
         // A mesh goes as the picture and measurements the serve made of it.
         if let Some((description, png)) = meshes.get(path) {
+            if png.is_empty() {
+                blocks.push(serde_json::json!({ "type": "text", "text": description }));
+                continue;
+            }
             blocks.push(serde_json::json!({
                 "type": "image",
                 "source": {
@@ -462,7 +476,6 @@ pub(crate) fn spawn_args(
     mcp_url: &str,
     token: &str,
     project_id: &str,
-    part: Option<&str>,
     model: Option<&str>,
     effort: Option<&str>,
     fast: bool,
@@ -515,17 +528,9 @@ pub(crate) fn spawn_args(
     // read back. A resume carries the id it was born with.
     args.push(if resume { "--resume" } else { "--session-id" }.into());
     args.push(session.to_string());
-    // Each chat column belongs to one part, and the session is started per
-    // column, so the part it is about rides in the prompt the session is born
-    // with. The project-wide conversation names no part.
-    let selected = match part.filter(|name| *name != crate::acp::PROJECT_CHAT) {
-        Some(crate::acp::NEW_PART) => crate::acp::NEW_PART_CONTEXT.to_string(),
-        Some(name) => format!(" This conversation is about the part \"{name}\", which is on screen beside the chat."),
-        None => String::new(),
-    };
     args.push("--append-system-prompt".into());
     args.push(format!(
-        "You are inside the nurb desktop app, working on nurb project_id \"{project_id}\".{selected} \
+        "You are inside the nurb desktop app, working on nurb project_id \"{project_id}\". \
          Everything goes through the nurb tools; there are no files to edit. \
          Call read_guide once before writing a part. \
          The user is a hobbyist with a 3D printer: plain words, no code and no file names unless asked.{}",
@@ -534,7 +539,7 @@ pub(crate) fn spawn_args(
     args
 }
 
-/// The child, under the same Seatbelt profile every agent runs in.
+/// The child, under the same OS sandbox every agent runs in.
 pub(crate) fn spawn(
     bin: &Path,
     args: Vec<String>,
@@ -556,7 +561,7 @@ pub(crate) fn spawn(
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .process_group(0)
+        .own_group()
         .spawn()
         .map_err(|e| format!("could not start Claude: {e}"))
 }
@@ -568,6 +573,7 @@ fn ready_binary() -> Result<PathBuf, String> {
     let version = std::process::Command::new(&bin)
         .arg("--version")
         .env("PATH", crate::env::user_path())
+        .no_window()
         .output()
         .ok()
         .and_then(|out| String::from_utf8(out.stdout).ok())
@@ -579,6 +585,7 @@ fn ready_binary() -> Result<PathBuf, String> {
     let signed_in = std::process::Command::new(&bin)
         .args(["auth", "status"])
         .env("PATH", crate::env::user_path())
+        .no_window()
         .output()
         .map(|out| out.status.success())
         .unwrap_or(false);
@@ -601,8 +608,7 @@ fn is_current(version: &str) -> bool {
 pub(crate) async fn start(
     app: tauri::AppHandle,
     project: PathBuf,
-    part: Option<String>,
-    channel: Channel<ChatEvent>,
+    channel: Sink,
     resume: Option<String>,
 ) -> Result<String, String> {
     use tauri::Manager;
@@ -633,7 +639,6 @@ pub(crate) async fn start(
                 &serve.url,
                 &serve.token,
                 &project_id,
-                part.as_deref(),
                 pick("model"),
                 pick("thought_level"),
                 pick("fast") == Some("on"),
@@ -671,7 +676,12 @@ pub(crate) async fn start(
     tauri::async_runtime::spawn(async move {
         let fresh = || launch(&id, false);
         read_stream(child, stdout, &channel, &session, &id, resume.is_some(), fresh).await;
-        app.state::<Drivers>().sessions.lock().unwrap().remove(&id);
+        // A quick resume reuses the id, and that newer session is not this one's to drop.
+        let drivers = app.state::<Drivers>();
+        let mut sessions = drivers.sessions.lock().unwrap();
+        if sessions.get(&id).is_some_and(|current| Arc::ptr_eq(current, &session)) {
+            sessions.remove(&id);
+        }
     });
     Ok(session_id)
 }
@@ -681,7 +691,7 @@ pub(crate) async fn start(
 async fn read_stream(
     mut child: Child,
     stdout: tokio::process::ChildStdout,
-    channel: &Channel<ChatEvent>,
+    channel: &Sink,
     session: &Session,
     session_id: &str,
     resumed: bool,
@@ -699,7 +709,7 @@ async fn read_stream(
         };
         for signal in map_line(&value) {
             match signal {
-                Signal::Event(event) => send(channel, event),
+                Signal::Event(event) => channel.send(event),
                 Signal::Init {
                     session_id: id,
                     tools_ready,
@@ -707,9 +717,7 @@ async fn read_stream(
                 } => {
                     // The child is alive either way; a note says what it lacks.
                     if !tools_ready {
-                        send(
-                            channel,
-                            ChatEvent::Note {
+                        channel.send(ChatEvent::Note {
                                 text: format!("The nurb tools did not connect ({detail}). Claude can talk, but it cannot touch the project until they do."),
                             },
                         );
@@ -725,7 +733,7 @@ async fn read_stream(
                     fast_blocked,
                 } => {
                     if let Some(reason) = fast_blocked.filter(|r| fast_said.as_ref() != Some(r)) {
-                        send(channel, ChatEvent::Note { text: fast_note(&reason) });
+                        channel.send(ChatEvent::Note { text: fast_note(&reason) });
                         fast_said = Some(reason);
                     }
                     let stopped = session.stopped.load(Ordering::SeqCst);
@@ -741,25 +749,34 @@ async fn read_stream(
                             }
                             Err(error) => error,
                         };
-                        send(channel, ChatEvent::Note { text: note });
+                        channel.send(ChatEvent::Note { text: note });
                         continue 'stream;
                     }
-                    // A failed turn leaves the child alive and waiting, so it
-                    // is a note, not the end of the session. Being signed out
-                    // is the exception: nothing more can happen in this child.
-                    if is_error && looks_signed_out(&text) {
+                    // A failed turn leaves the child alive and waiting, so it ends
+                    // the turn and not the session. Being signed out is the
+                    // exception: nothing more can happen in this child.
+                    let outcome = if is_error && looks_signed_out(&text) {
                         reported = true;
-                        send(channel, ChatEvent::SessionError { message: "auth_required".into() });
-                        session.signal(libc::SIGTERM);
+                        channel.send(ChatEvent::SessionError { message: "auth_required".into() });
+                        session.signal(crate::platform::SIGTERM);
+                        Err("auth_required".to_string())
                     } else if is_error && !stopped {
-                        let text = if text.is_empty() {
+                        // A usage limit lands here: the turn failed, so nothing
+                        // queued behind it may go out and fail the same way.
+                        Err(if text.is_empty() {
                             "Claude hit an error and stopped this turn.".to_string()
                         } else {
                             text
-                        };
-                        send(channel, ChatEvent::Note { text });
+                        })
+                    } else {
+                        Ok(stop)
+                    };
+                    let failure = outcome.as_ref().err().filter(|_| !reported).cloned();
+                    if !finish(session, outcome) {
+                        if let Some(text) = failure {
+                            channel.send(ChatEvent::Note { text });
+                        }
                     }
-                    finish(session, Ok(stop));
                 }
             }
         }
@@ -770,6 +787,9 @@ async fn read_stream(
         .ok()
         .and_then(|status| status.code())
         .unwrap_or(-1);
+    // The id is free for Windows to give another process now, so nothing may
+    // signal it again (a later sign-out or exit would end that process instead).
+    session.pgid.store(0, Ordering::SeqCst);
     // Every exit reaches the column, or a child that died before its first
     // turn leaves the column holding an id that answers nothing.
     let message = if session.stopped.load(Ordering::SeqCst) {
@@ -778,7 +798,7 @@ async fn read_stream(
         format!("Claude stopped unexpectedly (exit {code})")
     };
     if !reported {
-        send(channel, ChatEvent::SessionError {
+        channel.send(ChatEvent::SessionError {
             message: message.clone(),
         });
     }
@@ -795,7 +815,7 @@ async fn start_over(
     fresh: &impl Fn() -> Result<Child, String>,
 ) -> Result<tokio::process::ChildStdout, String> {
     let mut pipe = session.pipe.lock().await;
-    session.signal(libc::SIGTERM);
+    session.signal(crate::platform::SIGTERM);
     let _ = child.wait().await;
     let mut next = fresh()?;
     let stdin = next.stdin.take().ok_or("Claude has no input pipe")?;
@@ -812,14 +832,11 @@ async fn start_over(
     Ok(stdout)
 }
 
-fn send(channel: &Channel<ChatEvent>, event: ChatEvent) {
-    mirror(&event);
-    let _ = channel.send(event);
-}
-
-fn finish(session: &Session, outcome: Result<String, String>) {
-    if let Some(turn) = session.turn.lock().unwrap().take() {
-        let _ = turn.send(outcome);
+/// Ends the turn that is waiting, and says whether one was.
+fn finish(session: &Session, outcome: Result<String, String>) -> bool {
+    match session.turn.lock().unwrap().take() {
+        Some(turn) => turn.send(outcome).is_ok(),
+        None => false,
     }
 }
 
@@ -908,11 +925,11 @@ mod tests {
         assert_eq!(blocks.as_array().unwrap().last().unwrap()["text"], note);
     }
     use serde_json::Value;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, AtomicI32};
     use std::sync::{Arc, Mutex};
-    use tauri::ipc::{Channel, InvokeResponseBody};
 
     const STREAM: &str = include_str!("../tests/fixtures/claude-stream.jsonl");
 
@@ -1048,7 +1065,7 @@ mod tests {
 
     #[test]
     fn the_tools_are_the_nurb_server_and_nothing_else() {
-        let args = spawn_args("http://127.0.0.1:7373", "secret", "box", Some("lip"), Some("opus"), Some("high"), false, "sid", false);
+        let args = spawn_args("http://127.0.0.1:7373", "secret", "box", Some("opus"), Some("high"), false, "sid", false);
         let joined = args.join(" ");
         assert!(joined.contains("--strict-mcp-config"));
         assert!(joined.contains("http://127.0.0.1:7373/mcp"));
@@ -1056,15 +1073,14 @@ mod tests {
         assert!(joined.contains("--allowedTools mcp__nurb__*"));
         assert!(joined.contains("--model opus"));
         assert!(joined.contains("project_id \"box\""));
-        assert!(joined.contains("the part \"lip\""));
         assert!(joined.contains("--session-id sid"));
         // The default alias is the CLI's own choice, so it is never passed.
-        let default = spawn_args("http://x", "t", "box", None, Some("default"), Some("default"), false, "sid", true);
+        let default = spawn_args("http://x", "t", "box", Some("default"), Some("default"), false, "sid", true);
         assert!(!default.join(" ").contains("--model"));
         assert!(default.join(" ").contains("--resume sid"));
         assert!(!default.join(" ").contains("fastMode"));
         // Print mode reads fast mode from flag settings only.
-        let fast = spawn_args("http://x", "t", "box", None, None, None, true, "sid", false);
+        let fast = spawn_args("http://x", "t", "box", None, None, true, "sid", false);
         assert!(fast.join(" ").contains(r#"--settings {"fastMode":true}"#));
     }
 
@@ -1099,6 +1115,8 @@ mod tests {
     const GONE: &str = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":0,"stop_reason":null,"session_id":"sid","errors":["No conversation found with session ID: sid"]}"#;
 
     /// A driver session on a fake CLI, with the events it sends collected.
+    /// The fakes are shell scripts, so these run where /bin/sh does.
+    #[cfg(unix)]
     async fn fake_session(
         dir: &Path,
         script: &str,
@@ -1111,7 +1129,7 @@ mod tests {
         let launch = {
             let (bin, dir) = (bin.clone(), dir.to_path_buf());
             move |resume: bool| {
-                let args = spawn_args("http://x", "t", "box", None, None, None, false, "sid", resume);
+                let args = spawn_args("http://x", "t", "box", None, None, false, "sid", resume);
                 spawn(&bin, args, &dir, &dir)
             }
         };
@@ -1130,12 +1148,7 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let channel = {
             let seen = seen.clone();
-            Channel::new(move |body| {
-                if let InvokeResponseBody::Json(json) = body {
-                    seen.lock().unwrap().push(serde_json::from_str(&json).unwrap());
-                }
-                Ok(())
-            })
+            crate::acp::Sink::new(move |event| seen.lock().unwrap().push(serde_json::to_value(event).unwrap()))
         };
         let task = {
             let session = session.clone();
@@ -1158,6 +1171,7 @@ mod tests {
     /// Issue #331: every send failed forever once the transcript was cleaned
     /// up. The resume fails, a fresh child takes the same id, and the prompt
     /// that was waiting is the one it answers.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_resume_of_a_lost_session_starts_fresh_and_answers_the_prompt() {
         let dir = std::env::temp_dir().join(format!("nurb-claude-gone-{}", std::process::id()));
@@ -1177,7 +1191,7 @@ mod tests {
         assert_eq!(serde_json::from_str::<Value>(&received).unwrap()["message"]["content"], "taller");
         assert_eq!(notes(&seen), vec![super::RESTORE_FAILED.to_string()]);
         assert!(!seen.lock().unwrap().iter().any(|event| event["type"] == "session_error"), "{seen:?}");
-        session.signal(libc::SIGTERM);
+        session.signal(crate::platform::SIGTERM);
         task.await.unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1185,6 +1199,7 @@ mod tests {
     /// Issue #390: a token revoked on claude.ai still passes `claude auth
     /// status`, so the first sign of it is a failed turn. It has to reach the
     /// column as signed out, or the person gets the raw error and no way on.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_revoked_token_ends_the_session_as_signed_out() {
         let dir = std::env::temp_dir().join(format!("nurb-claude-revoked-{}", std::process::id()));
@@ -1207,8 +1222,24 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A limit fails the turn. Read as done, it would send everything queued behind it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_usage_limit_fails_the_turn_in_its_own_words() {
+        let dir = std::env::temp_dir().join(format!("nurb-claude-limit-{}", std::process::id()));
+        let script = "#!/bin/sh\nread line\necho '{\"type\":\"result\",\"is_error\":true,\"result\":\"You have hit your limit. It resets at 3pm.\"}'\ncat > /dev/null\n";
+        let (session, seen, task) = fake_session(&dir, script, false).await;
+        let answer = session.prompt(Value::String("taller".into())).await;
+        assert_eq!(answer.unwrap_err(), "You have hit your limit. It resets at 3pm.");
+        assert!(notes(&seen).is_empty(), "{:?}", notes(&seen));
+        session.signal(libc::SIGTERM);
+        task.await.unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// The same words from a child that was not resuming are not a lost
     /// transcript, and starting over there would loop for good.
+    #[cfg(unix)]
     #[tokio::test]
     async fn only_a_resume_starts_over() {
         let dir = std::env::temp_dir().join(format!("nurb-claude-noloop-{}", std::process::id()));
@@ -1224,6 +1255,7 @@ mod tests {
 
     /// The spawn path end to end against a fake CLI: the sandbox wrapper, the
     /// stdin line, and the recorded stream back out as events.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_turn_runs_against_a_fake_cli() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -1245,7 +1277,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let args = spawn_args("http://127.0.0.1:7373", "t", "box", None, None, None, false, "sid", false);
+        let args = spawn_args("http://127.0.0.1:7373", "t", "box", None, None, false, "sid", false);
         let mut child = spawn(&script, args, &dir, &dir).unwrap();
         let mut stdin = child.stdin.take().unwrap();
         stdin.write_all(b"{\"type\":\"user\"}\n").await.unwrap();

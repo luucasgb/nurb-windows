@@ -7,10 +7,11 @@ import {
   type ReactNode,
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
-import { Channel, invoke } from "@tauri-apps/api/core";
+import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -30,44 +31,32 @@ import {
   MeasurementCard,
   Menu,
   NewItemsPill,
+  SizeCard,
   SpecCard,
+  askedSizes,
   cue,
   useIsDark,
+  words,
+  type AskedSize,
   type MenuItem,
   type Message,
+  type SizeAnswer,
 } from "@nurb/ui";
-import { addMessage, addPartLink, startPart, titleDraft } from "@nurb/workbench/api";
 import { joinSpots, splitSpots, spotPlace } from "@nurb/workbench/spot";
 import {
   activity,
-  applyChatEvent,
-  CLAUDE_SIGN_IN,
   claudeNote,
-  clearUntilSend,
   describe,
-  finishedPartWrite,
   mentionedParts,
-  type ChatEvent,
-  type Item,
-  type PermissionOption,
-  type PartWrite,
   pruneLanded,
-  withNote,
+  type Item,
 } from "./chatItems";
-import { AttachmentDraft, restoreDraftText, stashDraft, unstashDraft } from "./chatDraft";
-import { chatKey } from "./chatColumns";
+import { AttachmentDraft, foldDrafts, restoreDraftText, stashDraft, unstashDraft, type Draft } from "./chatDraft";
+import { useTurn, type TurnMessage, type TurnStatus } from "./turns";
 import { titleCase } from "./parts";
+import { computer } from "./platform";
 
-// The whole-project conversation rides the per-part plumbing under a name no part
-// file can have. Twins live in App.tsx's mount and acp.rs's context line.
-export const PROJECT_CHAT = "//project";
-// A part being started inside a folder has no name yet. Its turns are stored
-// unnamed and handed to the part once the agent writes it. Twin in acp.rs.
-export const NEW_PART = "//new";
-// The engine's name for a part before the agent names it.
-const DRAFT_NAME = /^new_part(_\d+)?$/;
-
-type Permission = { id: number; title: string; options: PermissionOption[] };
+type Permission = TurnStatus["permissions"][number];
 
 // Mirrors ConfigRow in src-tauri/src/prefs.rs: the model, effort and fast selects,
 // as the agent itself describes them.
@@ -87,6 +76,8 @@ export const AGENT_LABEL: Record<string, string> = {
   claude: "Claude",
   codex: "Codex",
   gemini: "Gemini",
+  antigravity: "Antigravity",
+  mistral: "Mistral",
   cursor: "Cursor",
   grok: "Grok",
 };
@@ -99,7 +90,8 @@ const SECTION_LABEL: Record<string, string> = {
   fast: "Fast mode",
 };
 
-const basename = (path: string) => path.split("/").pop() ?? path;
+// Paths come from the OS, so Windows ones use backslashes.
+const basename = (path: string) => path.split(/[\\/]/).pop() ?? path;
 
 // The button's own label: the selected names, not the model ids, since those
 // are the agent's wire values and mean nothing to someone printing a bracket.
@@ -129,9 +121,6 @@ function permissionVariant(kind: string): "accent" | "outline" | "ghost" {
   return "ghost";
 }
 
-/** Word for word what the Claude driver says when a resume finds no transcript. */
-const RESTORE_FAILED = "Couldn't restore this conversation, so this is a fresh one.";
-
 // The first conversation on this Mac gets examples instead of an instruction: the
 // hard part of a first part is believing it can be asked for in plain words.
 const PRIMED_KEY = "nurb-composer-primed";
@@ -140,6 +129,7 @@ const FIRST_RUN_PLACEHOLDERS = [
   "a knob to replace the one I snapped off",
   "a bin that fits the drawer, not the other way round",
   "a keychain tag with my dog's name on it",
+  "a cookie cutter from my kid's drawing",
 ];
 
 // A locked-down webview throws on plain access, so an unreadable store counts as
@@ -187,7 +177,8 @@ function Turn({ who, n, text, children }: { who: string; n?: string; text?: stri
 // result, and the working line says what is happening while it happens.
 function isWork(message: Message): boolean {
   const payload = message.payload;
-  if (payload?.type === "step" || payload?.type === "build") return true;
+  // The card for a size stands at the end of the conversation, not where it was asked.
+  if (payload?.type === "step" || payload?.type === "build" || payload?.type === "ask") return true;
   // A size first written down is already in the plan's table; only a change is news.
   return payload?.type === "measurement" && !changedSize(payload.measurement);
 }
@@ -266,6 +257,48 @@ function SpotChip({ sentence, onRemove }: { sentence: string; onRemove?: () => v
   );
 }
 
+// A message waiting for the turn ahead of it. Its words open it back up in
+// the composer; the cross drops it.
+function QueuedRow({
+  entry,
+  label,
+  onEdit,
+  onRemove,
+}: {
+  entry: TurnMessage;
+  label: string;
+  onEdit: () => void;
+  onRemove: () => void;
+}) {
+  const { spots, rest } = splitSpots(entry.text);
+  const extras = [
+    spots.length ? `${spots.length} ${spots.length === 1 ? "spot" : "spots"}` : "",
+    entry.files.length ? `${entry.files.length} ${entry.files.length === 1 ? "file" : "files"}` : "",
+  ].filter(Boolean);
+  return (
+    <li className="flex items-start gap-2">
+      <span className="mono-caption w-[46px] shrink-0 pt-px text-faint">{label}</span>
+      <button
+        type="button"
+        title="edit before it sends"
+        className="text-chat line-clamp-2 min-w-0 flex-1 text-left text-muted hover:text-ink"
+        onClick={onEdit}
+      >
+        {rest || extras.join(", ")}
+        {rest && extras.length > 0 && <span className="text-faint"> · {extras.join(", ")}</span>}
+      </button>
+      <button
+        type="button"
+        className="grid size-4 shrink-0 place-items-center pt-0.5 text-faint hover:text-ink"
+        aria-label="remove queued message"
+        onClick={onRemove}
+      >
+        <Icon name="xmark" className="size-2.5" />
+      </button>
+    </li>
+  );
+}
+
 // What the person sent: the spots as chips, then their words.
 function Said({ text }: { text: string }) {
   const { spots, rest } = splitSpots(text);
@@ -312,103 +345,83 @@ function Stored({ message, who, n }: { message: Message; who: string; n?: string
 }
 
 function Chat({
+  projectId,
   path,
-  part,
   subject,
   wholeProject,
   messages,
-  landed,
-  agent,
+  defaultAgent,
   agents,
-  resume,
   hidden,
   seed,
   onSeed,
-  onSession,
-  onFresh,
   onAgent,
-  onBusy,
   onSignIn,
   parts,
   onStage,
   onOpenPart,
+  newPart,
+  onPartStarted,
 }: {
+  projectId: string;
   path: string;
-  // The project's own transcript, which outlives any one conversation. Hidden
-  // columns are handed an empty list, since only the selected project loads one.
-  messages: Message[];
-  // The column's identity: this is the part's conversation, whatever the
-  // viewer shows by the time a reply lands.
-  part: string;
   // What the copy calls this conversation: the part, or the folder when the
   // conversation is about every part in it.
-  subject?: string | null;
+  subject: string;
   // True only for a folder's own conversation. A project holding one part has a
   // single conversation, and it is that part's.
-  wholeProject?: boolean;
-  // Fixed for the life of the conversation: a resumed session keeps the agent
-  // that ran it, a fresh one takes the default from the agents pane.
-  agent: string;
+  wholeProject: boolean;
+  // Everything the project has stored, which outlives any one conversation.
+  messages: Message[];
+  // Who answers a project with no conversation yet. One that has spoken keeps the
+  // agent that ran it.
+  defaultAgent: string;
   // Everything the app can host, for the header's switcher.
   agents: { id: string; label: string; loggedIn: boolean | null }[];
-  // Every row the project has stored, this part's or not, so a live step can find its
-  // row even when it was a project-wide call that this part's transcript leaves out.
-  landed?: Message[];
-  resume: string | null;
   hidden: boolean;
   // Text waiting for the composer, from a viewer nudge. Prefilled when the column
   // is visible, never sent; onSeed reports it landed so the owner clears it.
   seed?: string | null;
   onSeed?: () => void;
-  onSession: (id: string) => void;
-  onFresh: () => void;
-  // Switching agents cannot move a conversation across two different session
-  // stores, so it starts a fresh one on the agent picked. `unstarted` is true
-  // when nothing has been said yet, which makes the pick the new default.
-  onAgent: (id: string, unstarted: boolean) => void;
-  onBusy: (busy: boolean) => void;
+  // Picking an agent before anything is said makes it the new default.
+  onAgent: (id: string) => void;
   onSignIn: (agent: string) => Promise<boolean>;
   // The project's parts, so a card for another part can show its name and picture.
   parts?: ChatPart[];
   // The part on screen, which needs no card: a one-part project talks in its project column.
   onStage?: string | null;
   onOpenPart?: (name: string) => void;
+  // The person asked for a new part in this project: the next send starts its row.
+  newPart?: boolean;
+  onPartStarted?: (name: string) => void;
 }) {
+  const turn = useTurn(projectId, onPartStarted);
+  const status = turn?.status;
+  const agent = status?.agent ?? defaultAgent;
+  const phase = status?.phase ?? "idle";
+  const restoring = phase === "restoring";
+  const busy = phase !== "idle" && !restoring;
+  const permissions = status?.permissions ?? [];
+  const queued = status?.queue ?? [];
   const label = AGENT_LABEL[agent] ?? agent;
   // Known signed out, not merely unknown: an unknown status stays quiet.
   const signedOut = agents.find((option) => option.id === agent)?.loggedIn === false;
-  // The sentinel never reaches copy: everywhere the column says its name, it
-  // says the name the owner gave it.
-  const isProject = part === PROJECT_CHAT;
-  const isNew = part === NEW_PART;
-  // The transcript names a part only once it exists.
-  const stamp = isProject || isNew ? null : part;
-  // A rename can land mid-turn, and the session's event handler outlives the render
-  // that made it, so a reply reads the name at the moment it arrives.
-  const stampRef = useRef(stamp);
-  stampRef.current = stamp;
-  const transcript = useRef(Promise.resolve());
-  const toolWrites = useRef(new Map<string, PartWrite | null>());
-  const linkScope = useRef<{ originId: string | null; turnId: string | null; linked: Set<string> } | null>(null);
-  // A first prompt starts its part once. The column moves to the new row a moment
-  // later, and a second send before it does must not start another.
-  const startedRef = useRef(false);
-  const aboutProject = wholeProject ?? isProject;
-  const spoken = subject ?? (isProject ? "this project" : part);
-  // Claude runs through the app's own driver, which stores the conversation in
-  // the project rather than replaying one of its own.
   const isClaude = agent === "claude";
-  // The folder's last segment is the project's id in the store.
-  const projectId = path.split("/").filter(Boolean).pop() ?? "";
-  const [items, setItems] = useState<Item[]>([]);
-  const [busy, setBusy] = useState(false);
-  // A resumed transcript starts loading after the first paint, so treat it as
-  // starting immediately rather than briefly exposing a live composer.
-  const [starting, setStarting] = useState(Boolean(resume));
-  // A refused prompt needs explicit resend guidance; a proactive or resume sign-in does not.
-  const [authNeeded, setAuthNeeded] = useState<"none" | "sign-in" | "resume" | "resend">("none");
+  // Something went wrong in this window rather than in the turn: a photo that would
+  // not save, a sign-in that failed. The next send clears it.
+  const [note, setNote] = useState<string | null>(null);
+  // Switching agents cannot move a conversation across two different session
+  // stores, so an agent that needs signing in says so here, with a button. Claude's
+  // sign-in has the same button as every other agent's.
+  const trouble = status?.trouble ?? null;
+  const signInNeeded = Boolean(trouble?.includes("auth_required"));
+  const troubleNote = !trouble || signInNeeded ? null : (isClaude && claudeNote(trouble)) || trouble;
+  // New part asks once: a second message before the part is up is about the same one.
+  const newPartSent = useRef(false);
+  useEffect(() => {
+    if (!newPart) newPartSent.current = false;
+  }, [newPart]);
   const [signingIn, setSigningIn] = useState(false);
-  const [permissions, setPermissions] = useState<Permission[]>([]);
   // Absolute paths; the Rust side reads them at send time.
   const [attachments, setAttachments] = useState<string[]>([]);
   // Spots clicked on the part, as their sentences: chips in the composer, text to the agent.
@@ -419,17 +432,12 @@ function Chat({
     (more: string[]) => setSpots((list) => [...new Set([...list, ...more])]),
     [],
   );
-  // Stop can land before the prompt has gone out, while the files are checked or
-  // the session starts. There is nothing to interrupt yet, so the send stands down.
-  const stoppedRef = useRef(false);
-  const promptingRef = useRef(false);
   const attachmentDraftRef = useRef<AttachmentDraft | null>(null);
   if (!attachmentDraftRef.current) {
     attachmentDraftRef.current = new AttachmentDraft(setAttachments);
   }
   const attachmentDraft = attachmentDraftRef.current;
-  // A photo in the draft shows as a picture. One request per path, kept, so the
-  // send reuses the picture the composer already shows.
+  // A photo in the draft shows as a picture. One request per path, kept.
   const thumbnailRequests = useRef(new Map<string, Promise<string | null>>());
   const thumbnailOf = useCallback((path: string) => {
     let request = thumbnailRequests.current.get(path);
@@ -461,18 +469,15 @@ function Chat({
   // The project's transcript in the order it was written, then whatever this
   // turn has produced that has not reached the store yet.
   const ordered = [...messages].sort((a, b) => (a.sequence_number ?? 0) - (b.sequence_number ?? 0));
-  const said = messages.length > 0 || items.length > 0;
-  // The newest stored row, read at event time so a step remembers where the
-  // transcript stood when it was called.
-  const seqRef = useRef(0);
+  const live = turn?.items;
+  const items = useMemo(() => pruneLanded(live ?? [], messages), [live, messages]);
+  // The message being answered, until its row is in the transcript.
+  const current = status?.current && !messages.some((m) => m.id === status.current?.id) ? status.current : null;
+  const said = messages.length > 0 || items.length > 0 || current !== null;
   // When the agent last said anything, so a long silent think shows its length.
   // The clock only ticks while a turn runs.
-  const quietSince = useRef(Date.now());
+  const quietSince = Math.max(turn?.heard ?? 0, status?.since ?? 0);
   const [clock, setClock] = useState(() => Date.now());
-  seqRef.current = messages.reduce((top, m) => Math.max(top, m.sequence_number ?? 0), 0);
-  useEffect(() => {
-    setItems((list) => pruneLanded(list, landed ?? messages));
-  }, [landed, messages]);
   useEffect(() => {
     if (!busy) return;
     setClock(Date.now());
@@ -482,22 +487,7 @@ function Chat({
   // The model and effort this conversation runs on. Empty before the agent has
   // ever reported its lists, which is only ever the first chat on this Mac.
   const [config, setConfig] = useState<ConfigRow[]>([]);
-  const sessionRef = useRef<string | null>(null);
-  // The part named in a Claude session's system prompt, which cannot change once
-  // the process is up. Older than `part` after a rename.
-  const promptedPartRef = useRef(part);
-  // A resume id is single-use after the adapter accepts it. Authentication
-  // failures retain it; a dead resumed session must not replay it again.
-  const resumeRef = useRef<string | null>(resume);
-  const restoringRef = useRef(Boolean(resume));
-  // Refs, not state: these guard against races within a tick (double-Enter)
-  // and after unmount, where state reads are stale or gone.
-  const closedRef = useRef(false);
-  const sendingRef = useRef(false);
-  const nextLocalIdRef = useRef(1);
-  // In-flight start, shared across StrictMode's double mount so a resume on
-  // mount cannot spawn two adapters.
-  const startRef = useRef<Promise<string> | null>(null);
+  const session = status?.session ?? null;
   const scrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   // The composer grows with its text, two lines at rest and twelve at most,
@@ -510,30 +500,16 @@ function Chat({
     box.style.height = `${box.scrollHeight}px`;
     setEmpty(box.value.trim().length === 0);
   };
-  // Latest callbacks behind stable refs so ensureSession never goes stale.
-  const onSessionRef = useRef(onSession);
-  onSessionRef.current = onSession;
-  const onBusyRef = useRef(onBusy);
-  onBusyRef.current = onBusy;
-
-  useEffect(() => {
-    // A removed column cannot leave a stale rail dot behind. Turn transitions
-    // report synchronously in send(), before adapter startup can race UI state.
-    return () => onBusyRef.current(false);
-  }, []);
-
-  useEffect(() => {
-    // Kill the adapter when this project's chat column goes away. StrictMode
-    // remounts reuse the refs, so closed is reset on mount.
-    closedRef.current = false;
-    return () => {
-      closedRef.current = true;
-      const session = sessionRef.current;
-      sessionRef.current = null;
-      if (session) invoke("close_chat", { sessionId: session }).catch(() => {});
-    };
-  }, []);
-
+  // Unsent work goes back ahead of whatever is in the composer now.
+  const returnToComposer = (draft: Draft) => {
+    const { spots: back, rest } = splitSpots(draft.text);
+    addSpots(back);
+    if (inputRef.current && rest) {
+      inputRef.current.value = restoreDraftText(rest, inputRef.current.value);
+      grow();
+    }
+    attachmentDraft.restore(draft.files);
+  };
   useEffect(() => {
     // The scroller is ChatPanel's own column; the ref rides the transcript it
     // wraps, since the panel shell keeps that element to itself.
@@ -556,12 +532,24 @@ function Chat({
     if (pane && pinnedRef.current) pane.scrollTop = pane.scrollHeight;
   }, [messages, items, permissions, busy]);
 
+  // The sizes the agent is waiting for. One answered on a phone closes here too, because
+  // the answer is written into the same row.
+  const sizes = useMemo(() => askedSizes(messages), [messages]);
+  // The same answer keeps its id until it is in, so a repeat is not a second one.
+  const answerIds = useRef(new Map<string, string>());
+  const answerSize = async (ask: AskedSize, size: SizeAnswer) => {
+    const id = answerIds.current.get(ask.id) ?? crypto.randomUUID().replace(/-/g, "");
+    answerIds.current.set(ask.id, id);
+    const message = { id, text: "", files: [], agent, wholeProject, onStage: onStage ?? null };
+    await invoke("turn_size", { projectId, ask: ask.id, size, message });
+  };
+
   // Everything the agent has put on screen, counted so a reply that is still
   // streaming moves the number. The user's own lines are not news to the user.
   const replyMark =
     messages.filter((m) => m.role !== "user").length +
     items.reduce(
-      (n, item) => n + (item.kind === "agent" ? item.text.length : item.kind === "user" ? 0 : 1),
+      (n, item) => n + (item.kind === "agent" ? item.text.length : 1),
       0,
     );
   useEffect(() => {
@@ -577,28 +565,35 @@ function Chat({
     if (pane) pane.scrollTop = pane.scrollHeight;
   };
 
-  // New conversation clears the composer; every other remount keeps it.
-  const discardRef = useRef(false);
-  const keyRef = useRef(chatKey(path, part));
-  keyRef.current = chatKey(path, part);
   useEffect(() => {
     const box = inputRef.current;
-    const draft = unstashDraft(keyRef.current);
-    const { spots: stashedSpots, rest } = splitSpots(draft.text);
-    addSpots(stashedSpots);
-    if (box && rest) {
-      box.value = restoreDraftText(rest, box.value);
-      grow();
-    }
-    attachmentDraft.restore(draft.files);
-    return () => {
-      if (discardRef.current) return;
-      stashDraft(keyRef.current, {
+    returnToComposer(unstashDraft(projectId));
+    return () =>
+      stashDraft(projectId, {
         text: joinSpots(spotsRef.current, box?.value ?? ""),
         files: attachmentDraft.current,
       });
-    };
-  }, [attachmentDraft, addSpots]);
+  }, [projectId, attachmentDraft, addSpots]);
+
+  // Unsent messages become a draft again. One that was starting a new part still is,
+  // and one that lands after this column has gone waits with its project's draft.
+  const takeBack = (back: TurnMessage[]) => {
+    if (back.length === 0) return;
+    if (back.some((message) => message.newPart)) newPartSent.current = false;
+    const draft = foldDrafts(back);
+    if (inputRef.current) returnToComposer(draft);
+    else stashDraft(projectId, foldDrafts([draft, unstashDraft(projectId)]));
+  };
+
+  // A stopped or failed turn is the person's move: what it left unsent comes back
+  // to the composer, in order, ahead of anything typed since.
+  const unsent = Boolean(status?.paused) && phase === "idle" && !hidden;
+  useEffect(() => {
+    if (!unsent) return;
+    invoke<TurnMessage[]>("turn_reclaim", { projectId })
+      .then(takeBack)
+      .catch(() => {});
+  }, [unsent, projectId]);
 
   useEffect(() => {
     // Dev-only test hook: the Rust side forwards loopback-socket text here so
@@ -614,8 +609,7 @@ function Chat({
   }, []);
 
   useEffect(() => {
-    // Same hook, submit half: every mounted column hears the event, so only
-    // the visible one sends.
+    // Same hook, submit half.
     if (!import.meta.env.DEV || hidden) return;
     const unlisten = listen("test-send", () => {
       inputRef.current?.form?.requestSubmit();
@@ -647,8 +641,7 @@ function Chat({
 
   useEffect(() => {
     // OS file drags arrive as Tauri window events with paths, not HTML5 drops.
-    // Every part's chat is mounted at once, so only the visible column listens
-    // or one drop would attach to every conversation.
+    // A drop on the library is not for a conversation nobody can see.
     if (hidden) return;
     const unlisten = getCurrentWebview().onDragDropEvent((event) => {
       if (event.payload.type === "enter") setDropping(true);
@@ -664,90 +657,25 @@ function Chat({
     };
   }, [hidden, attachmentDraft]);
 
-  const applyEvent = useCallback(
-    (event: ChatEvent) => {
-      quietSince.current = Date.now();
-      const save = (write: () => Promise<unknown>, landed?: () => void) => {
-        transcript.current = transcript.current
-          .then(write)
-          .then(() => landed?.())
-          .catch((e) => setItems((list) => withNote(list, String(e))));
-      };
-      const scope = linkScope.current;
-      if (scope && !restoringRef.current) {
-        const written =
-          event.type === "tool_call" || event.type === "tool_call_update"
-            ? finishedPartWrite(toolWrites.current, event)
-            : event.type === "part_written" ? event.part_write : null;
-        if (written?.project_id === projectId && !scope.linked.has(written.part_name)) {
-          scope.linked.add(written.part_name);
-          save(() => addPartLink(projectId, written.part_name, scope.originId, scope.turnId));
-        }
-      }
-      switch (event.type) {
-        case "session_info":
-          // Titles have no home since the visible session list went away.
-          return;
-        case "permission_request":
-          setPermissions((list) => [
-            ...list,
-            { id: event.id, title: event.title, options: event.options },
-          ]);
-          return;
-        case "permission_resolved":
-          setPermissions((list) => list.filter((p) => p.id !== event.id));
-          return;
-        case "prose":
-          // The finished block belongs to the project, not to this session, so
-          // it is written to the transcript and the streaming copy is dropped.
-          if (isClaude) {
-            // Drop the streaming copy only once the row exists, or the text
-            // blinks out for the refetch's round trip.
-            const part = stampRef.current;
-            save(
-              () => addMessage(projectId, "assistant", event.text, part),
-              () => setItems((list) => applyChatEvent(list, event, Date.now(), seqRef.current)),
-            );
-            return;
-          }
-          break;
-        case "session_error": {
-          // The dead session is gone from the Rust map too; forgetting it here
-          // is what lets the next send start the fresh chat the note promises.
-          // The driver's session lives on disk, so the next start resumes it.
-          if (isClaude && sessionRef.current) resumeRef.current = sessionRef.current;
-          sessionRef.current = null;
-          const trouble = isClaude ? claudeNote(event.message) : null;
-          if (trouble) {
-            setItems((list) => withNote(list, trouble, { untilSend: true }));
-            return;
-          }
-          break;
-        }
-        case "note":
-          // A failed restore has been said once it is read; for Claude it would
-          // otherwise sit below the stored turns for good.
-          if (isClaude && event.text === RESTORE_FAILED) {
-            setItems((list) => withNote(list, RESTORE_FAILED, { untilSend: true }));
-            return;
-          }
-          break;
-      }
-      setItems((list) => applyChatEvent(list, event, Date.now(), seqRef.current));
-    },
-    [isClaude, projectId],
-  );
-
+  // Only the newest ask lands: opening another agent's conversation asks again, and
+  // the slower answer is for the wrong one. Until the runner answers, nobody knows
+  // whose conversation this is.
+  const known = turn !== null;
+  const configAsk = useRef(0);
   const refreshConfig = useCallback(() => {
-    invoke<ConfigRow[]>("chat_config", { agent, sessionId: sessionRef.current })
+    if (!known) return;
+    const ask = ++configAsk.current;
+    invoke<ConfigRow[]>("chat_config", { agent, sessionId: session })
       // An agent this project has never run has no cached lists yet; one
       // throwaway session fills them, so the very first menu has models in it.
       .then((rows) =>
         rows.length > 0 ? rows : invoke<ConfigRow[]>("probe_chat_config", { agent, path }),
       )
-      .then(setConfig)
+      .then((rows) => {
+        if (ask === configAsk.current) setConfig(rows);
+      })
       .catch(() => {});
-  }, [agent, path]);
+  }, [known, agent, path, session]);
 
   useEffect(refreshConfig, [refreshConfig]);
 
@@ -770,7 +698,7 @@ function Chat({
         setConfig(
           await invoke<ConfigRow[]>("set_chat_config", {
             agent,
-            sessionId: sessionRef.current,
+            sessionId: session,
             category,
             value,
           }),
@@ -779,241 +707,45 @@ function Chat({
         refreshConfig();
       }
     },
-    [agent, refreshConfig],
+    [agent, session, refreshConfig],
   );
 
-  const ensureSession = useCallback(async () => {
-    if (sessionRef.current) return sessionRef.current;
-    // One start at a time: StrictMode double-mounts share this promise, so a
-    // resume on mount cannot spawn two adapters.
-    if (startRef.current) return startRef.current;
-    const start = (async () => {
-      const requestedResume = resumeRef.current;
-      restoringRef.current = Boolean(requestedResume);
-      setStarting(true);
-      try {
-        const onEvent = new Channel<ChatEvent>();
-        onEvent.onmessage = applyEvent;
-        const session = await invoke<string>("start_chat", {
-          path,
-          agent,
-          part,
-          onEvent,
-          resume: requestedResume,
-        });
-        if (closedRef.current) {
-          // The user switched projects while the adapter was starting; without
-          // this, the session outlives its column until app exit.
-          invoke("close_chat", { sessionId: session }).catch(() => {});
-          throw new Error("chat closed");
-        }
-        sessionRef.current = session;
-        promptedPartRef.current = part;
-        resumeRef.current = null;
-        onSessionRef.current(session);
-        // The live session is authoritative: it may have clamped a remembered
-        // pick the account no longer offers.
-        refreshConfig();
-        return session;
-      } finally {
-        startRef.current = null;
-        setStarting(false);
-      }
-    })();
-    startRef.current = start;
-    return start;
-  }, [path, part, agent, applyEvent, refreshConfig]);
+  // Back into the composer to be changed, ahead of anything typed since.
+  const editQueued = async (id: string) => {
+    const back = await invoke<TurnMessage | null>("turn_unqueue", { projectId, id });
+    if (!back) return;
+    takeBack([back]);
+    inputRef.current?.focus();
+  };
 
-  const restoreSession = useCallback(async () => {
-    try {
-      await ensureSession();
-    } catch (e) {
-      const message = String(e);
-      if (message === "Error: chat closed") return;
-      const trouble = isClaude ? claudeNote(message) : null;
-      if (trouble) {
-        setItems((list) => withNote(list, trouble, { untilSend: true }));
-      } else if (message.includes("auth_required")) {
-        setAuthNeeded("resume");
-      } else {
-        setItems((list) => [...list, { kind: "note", text: message }]);
-      }
-    }
-  }, [ensureSession, isClaude]);
-
-  useEffect(() => {
-    // A history session replays its transcript when it opens, not on the first send; reuse this path after sign-in.
-    if (resume) restoreSession();
-  }, [resume, restoreSession]);
-
-  const send = useCallback(
-    async (text: string, files: string[]) => {
-      sendingRef.current = true;
-      stoppedRef.current = false;
-      const pictures = await Promise.all(files.map(thumbnailOf));
-      const sentThumbnails = pictures.some(Boolean) ? pictures : undefined;
-      // Live notes sit below Claude's stored turns, so a note about the last
-      // attempt would trail every later reply unless this send clears it.
-      setItems(clearUntilSend);
-      const localId = nextLocalIdRef.current++;
-      // Claude's turn is stored, not replayed, so the line comes back from the
-      // project instead of living here for the session.
-      if (!isClaude) {
-        setItems((list) => [
-          ...list,
-          {
-            kind: "user",
-            text,
-            files: files.length ? files.map(basename) : undefined,
-            thumbnails: sentThumbnails,
-            localId,
-          },
-        ]);
-      }
-      quietSince.current = Date.now();
-      setBusy(true);
-      onBusyRef.current(true);
-      // The send is the only half of the turn that makes a sound. Stopping is
-      // the user changing their mind, which is not news to them.
-      cue("press");
-      setAuthNeeded("none");
-      let completed = false;
-      let stored = false;
-      let refused = false;
-      // Nothing was sent. Restore it ahead of any next draft composed during
-      // the turn, and keep both turns' attachments.
-      const restoreDraft = () => {
-        setItems((list) =>
-          list.filter((item) => item.kind !== "user" || item.localId !== localId),
-        );
-        const { spots: sentSpots, rest } = splitSpots(text);
-        addSpots(sentSpots);
-        if (inputRef.current) {
-          inputRef.current.value = restoreDraftText(rest, inputRef.current.value);
-          grow();
-        }
-        attachmentDraft.restore(files);
-      };
-      try {
-        await transcript.current;
-        if (files.length > 0) {
-          refused = true;
-          await invoke("check_attachments", { attachments: files, claude: isClaude });
-          refused = false;
-        }
-        const session = await ensureSession();
-        if (stoppedRef.current) {
-          restoreDraft();
-          return;
-        }
-        const starting = (isNew || (isProject && !aboutProject)) && !startedRef.current;
-        let started: string | null = null;
-        let drafted = false;
-        let turnId: string | null = null;
-        let originId = parts?.find((p) => p.name === (stamp ?? (!aboutProject ? subject : null)))?.id ?? null;
-        if (isClaude) {
-          const said = await addMessage(
-            projectId,
-            "user",
-            text,
-            stamp,
-            files.length ? files.map(basename) : undefined,
-            sentThumbnails,
-            isNew && starting,
-          );
-          started = said.part ?? null;
-          drafted = said.drafted;
-          turnId = said.id;
-          stored = true;
-        } else if (starting) {
-          // This agent keeps its own transcript, so the part is started on its own.
-          const draft = await startPart(projectId, text, isNew);
-          ({ part: started, drafted } = draft);
-          originId = draft.part_id ?? originId;
-        }
-        if (starting) startedRef.current = true;
-        if (drafted && text) {
-          // A short name from the same agent, while the real turn thinks. Best effort:
-          // without one the card keeps the prompt's opening words.
-          void invoke<string | null>("name_part", { agent, text })
-            .then((title) => (title ? titleDraft(projectId, started, title) : null))
-            .catch(() => {});
-        }
-        promptingRef.current = true;
-        toolWrites.current.clear();
-        linkScope.current = { originId, turnId, linked: new Set() };
-        // A new part's chat moves to the row its first prompt made, a placeholder the
-        // agent's first write replaces, so that move is no rename to announce.
-        const renamed =
-          isClaude &&
-          promptedPartRef.current !== part &&
-          promptedPartRef.current !== NEW_PART &&
-          !DRAFT_NAME.test(promptedPartRef.current);
-        promptedPartRef.current = part;
-        await invoke<string>("send_prompt", {
-          sessionId: session,
-          // For the agent only: the transcript already holds what the person typed.
-          text: renamed ? `${text}\n\n(This part is now called "${part}". Use that name from here on.)` : text,
-          // Claude's part rides in its system prompt, and this only says where the
-          // session is filed: under the new part's row once the first prompt made one.
-          part: (isClaude && isNew && started) || part || null,
-          attachments: files,
-        });
-        completed = true;
-      } catch (e) {
-        const message = String(e);
-        const trouble = isClaude ? claudeNote(message) : null;
-        if (trouble || refused || message.includes("auth_required")) {
-          if (!stored) restoreDraft();
-          if (trouble) setItems((list) => withNote(list, trouble, { untilSend: true }));
-          else if (refused) setItems((list) => withNote(list, message, { untilSend: true }));
-          else setAuthNeeded("resend");
-        } else {
-          setItems((list) => withNote(list, message));
-        }
-      } finally {
-        promptingRef.current = false;
-        sendingRef.current = false;
-        setBusy(false);
-        onBusyRef.current(false);
-        setPermissions([]);
-        // Every completed turn gets a cue, where the old chime waited 8s: the cue
-        // is short enough that a short reply can have one, and it marks the beat.
-        // Two of them: "ready" is for someone watching the part, "arrival"
-        // carries to another window, where the reply is news rather than a beat.
-        if (completed) cue(document.hasFocus() ? "ready" : "arrival");
-      }
-    },
-    [ensureSession, part, wholeProject, attachmentDraft, addSpots, isClaude, projectId, thumbnailOf, agent, parts, subject],
-  );
-
-  const submit = async (event: FormEvent<HTMLFormElement>) => {
+  // One send at a time leaves this window, so a message typed while a pasted photo
+  // is still saving cannot overtake the one the photo belongs to.
+  const sending = useRef(Promise.resolve());
+  const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const box = inputRef.current;
     const text = joinSpots(spots, box?.value.trim() ?? "");
-    // sendingRef, not busy: two Enters in one tick both read the stale state,
-    // and a double send would spawn a second adapter. A photo alone is a
-    // legitimate message ("model this"), so attachments count as content.
-    if (
-      (!text && !attachmentDraft.hasContent) ||
-      sendingRef.current ||
-      starting ||
-      startRef.current
-    )
-      return;
-    // Reserve the turn before waiting: a second Enter must not queue another
-    // send while a pasted image is still crossing the IPC boundary.
-    sendingRef.current = true;
+    // A photo alone is a legitimate message ("model this"), so attachments count.
+    if (!text && !attachmentDraft.hasContent) return;
     setSpots([]);
+    setNote(null);
     if (box) {
       box.value = "";
       grow();
     }
-    const files = await attachmentDraft.take();
-    if (!text && files.length === 0) {
-      sendingRef.current = false;
-      return;
-    }
+    const files = attachmentDraft.take();
+    const startsPart = Boolean(newPart) && !newPartSent.current;
+    if (startsPart) newPartSent.current = true;
+    const message = {
+      id: crypto.randomUUID().replace(/-/g, ""),
+      text,
+      agent,
+      newPart: startsPart,
+      wholeProject,
+      onStage: onStage ?? null,
+    };
+    // Only a send that starts a turn makes a sound; a queued one is not the turn yet.
+    if (!busy) cue("press");
     if (!primed) {
       try {
         localStorage.setItem(PRIMED_KEY, "1");
@@ -1022,7 +754,17 @@ function Chat({
       }
       setPrimed(true);
     }
-    send(text, files);
+    sending.current = sending.current.then(async () => {
+      const taken = await files;
+      // A photo that failed to save leaves nothing to send.
+      if (!text && taken.length === 0) return;
+      try {
+        await invoke("turn_send", { projectId, message: { ...message, files: taken } });
+      } catch (e) {
+        takeBack([{ ...message, files: taken }]);
+        setNote(String(e));
+      }
+    });
   };
 
   const attach = async () => {
@@ -1030,6 +772,18 @@ function Chat({
     if (!picked) return;
     const paths = Array.isArray(picked) ? picked : [picked];
     attachmentDraft.add(paths);
+  };
+
+  // A photo in place of a size is an ordinary message, with its first words written.
+  const photoOfSize = async (ask: AskedSize) => {
+    const picked = await open({ multiple: true, title: "Choose a photo", filters: [{ name: "Photos", extensions: ["jpg", "jpeg", "png", "heic", "webp"] }] });
+    if (!picked) return;
+    attachmentDraft.add(Array.isArray(picked) ? picked : [picked]);
+    const box = inputRef.current;
+    if (!box) return;
+    box.value = restoreDraftText(`I can't measure the ${words(ask.name).toLowerCase()}. Here is a photo.`, box.value);
+    grow();
+    box.focus();
   };
 
   // A pasted image (a screenshot, or an image copied from another app) has no
@@ -1053,7 +807,7 @@ function Chat({
     );
     attachmentDraft
       .track(saved)
-      .catch((e) => setItems((list) => [...list, { kind: "note", text: String(e) }]));
+      .catch((e) => setNote(String(e)));
   };
 
   // The viewer listens for this and snaps its grid to the standard pitch. Once
@@ -1097,18 +851,15 @@ function Chat({
     }
   };
 
-  const cancel = () => {
-    stoppedRef.current = true;
-    const session = sessionRef.current;
-    if (session && promptingRef.current) {
-      invoke("cancel_turn", { sessionId: session }).catch(() => {});
-    }
-  };
+  const cancel = () => void invoke("turn_stop", { projectId }).catch(() => {});
+
+  // A different agent cannot read this one's conversation, so either way it is new.
+  const startFresh = (next: string | null) =>
+    invoke("turn_fresh", { projectId, agent: next }).catch((e) => setNote(String(e)));
 
   // One menu: which agent, then that agent's own settings (its model, and how
   // hard it thinks). Picking an agent only turns the menu to it, because the
-  // real switch remounts this column and would take the open menu with it;
-  // the switch lands when the menu closes.
+  // real switch starts a fresh conversation; it lands when the menu closes.
   const [focus, setFocus] = useState<string | null>(null);
   const [focusRows, setFocusRows] = useState<ConfigRow[]>([]);
   const [focusState, setFocusState] = useState<"ready" | "loading" | "error">("ready");
@@ -1132,7 +883,9 @@ function Chat({
       })
       .catch((error) => {
         if (stale) return;
-        setFocusError(String(error));
+        // The sign-in marker is for code; the badge beside the agent already
+        // says what to do about it.
+        setFocusError(String(error).replace(/^auth_required:\s*/, ""));
         setFocusState("error");
       });
     return () => {
@@ -1172,10 +925,13 @@ function Chat({
           {
             section: "Conversation",
             label: "New conversation",
-            disabled: busy || starting,
+            disabled: busy || restoring,
             onSelect: () => {
-              discardRef.current = true;
-              onFresh();
+              setSpots([]);
+              for (const file of attachmentDraft.current) attachmentDraft.remove(file);
+              if (inputRef.current) inputRef.current.value = "";
+              grow();
+              void startFresh(null);
             },
           },
         ]
@@ -1237,7 +993,10 @@ function Chat({
   ];
   // The menu closing is the commit: the agent it was turned to takes over.
   const menuClosed = () => {
-    if (focus && focus !== agent) onAgent(focus, !said);
+    if (focus && focus !== agent) {
+      if (!said) onAgent(focus);
+      void startFresh(focus);
+    }
     setFocus(null);
   };
   const footer =
@@ -1250,23 +1009,17 @@ function Chat({
         : undefined;
 
   const signIn = async () => {
-    const needsResend = authNeeded === "resend";
-    const needsRestore = authNeeded === "resume";
+    const answered = status?.retry;
     setSigningIn(true);
+    setNote(null);
     try {
       if (!(await onSignIn(agent))) return;
-      setAuthNeeded("none");
-      if (needsRestore) await restoreSession();
-      // Only a refused message needs sending again; a proactive sign-in has nothing to repeat.
-      if (needsResend) {
-        setItems((list) =>
-          withNote(list, "Signed in. Send your message again.", { untilSend: true }),
-        );
-      }
+      await invoke("turn_signed_in", { projectId });
+      // A message already in the transcript is answered now. One that never went
+      // out is back in the composer, and sending it is the person's call.
+      if (signInNeeded && !answered && !empty) setNote("Signed in. Send your message again.");
     } catch (e) {
-      setItems((list) => [...list, { kind: "note", text: String(e) }]);
-      // Keep retry visible even though the failure adds an item to the transcript.
-      setAuthNeeded((state) => (state === "none" ? "sign-in" : state));
+      setNote(String(e));
     } finally {
       setSigningIn(false);
     }
@@ -1282,17 +1035,10 @@ function Chat({
   };
 
   // First run, an idle composer, nothing typed: the examples have the floor.
-  const priming = !primed && !busy && !starting && empty;
+  const priming = !primed && !busy && !restoring && empty;
 
-  const answerPermission = (permission: Permission, optionId: string) => {
-    const session = sessionRef.current;
-    if (!session) return;
-    setPermissions((list) => list.filter((p) => p.id !== permission.id));
-    invoke("respond_permission", {
-      sessionId: session,
-      requestId: permission.id,
-      optionId,
-    }).catch(() => {});
+  const answerPermission = (permission: Permission, option: string) => {
+    invoke("turn_answer", { projectId, request: permission.id, option }).catch(() => {});
   };
 
   // Turn numbers run across the stored transcript and whatever this turn has
@@ -1304,13 +1050,23 @@ function Chat({
   // tool calls in between are how it got there, and stay off the page.
   const flow: ({ kind: "stored"; message: Message } | { kind: "live"; item: Item; index: number })[] = [];
   for (const message of ordered) if (message.content || !isWork(message)) flow.push({ kind: "stored", message });
-  items.forEach((item, index) => item.kind !== "step" && flow.push({ kind: "live", item, index }));
+  items.forEach((item, index) => {
+    if (item.kind === "step") return;
+    // The prose between two thoughts moves into the transcript when it lands, which
+    // would leave two Thinking rows touching. They read as one.
+    const prior = flow[flow.length - 1];
+    if (item.kind === "thought" && prior?.kind === "live" && prior.item.kind === "thought") {
+      prior.item = { ...prior.item, text: prior.item.text + item.text };
+      return;
+    }
+    flow.push({ kind: "live", item, index });
+  });
 
   // A tool write owns its card's place in the transcript. Prose can link parts
   // the agent referred to without writing.
-  const offered = (parts ?? []).filter((p) => p.name !== part && p.name !== onStage);
+  const offered = (parts ?? []).filter((p) => p.name !== onStage);
   const cardsAt = new Map<number, string[]>();
-  if (onOpenPart && !isNew && offered.length > 0) {
+  if (onOpenPart && offered.length > 0) {
     const last = new Map<string, number>();
     const written = new Map<string, number>();
     const names = new Map(offered.map((p) => [p.id, p.name]));
@@ -1347,20 +1103,13 @@ function Chat({
         <Stored
           key={entry.message.id}
           message={entry.message}
-          who={label}
+          who={AGENT_LABEL[entry.message.agent ?? ""] ?? label}
           n={entry.message.content || entry.message.files?.length ? nextTurn() : undefined}
         />
       );
     }
     const { item, index } = entry;
     switch (item.kind) {
-      case "user":
-        return (
-          <Turn key={index} who="You" n={nextTurn()} text={item.text}>
-            <Said text={item.text} />
-            {item.files && <Attached names={item.files} thumbnails={item.thumbnails} />}
-          </Turn>
-        );
       case "agent":
         return (
           <Turn key={index} who={label} n={nextTurn()} text={item.text}>
@@ -1414,7 +1163,7 @@ function Chat({
       picker={
         <Menu
           label={config.length > 0 ? `${label} is set to ${summarize(config)}` : "switch agents"}
-          disabled={busy || starting}
+          disabled={busy || restoring}
           triggerClassName="mono-caption h-[22px] max-w-[212px] gap-1.5 border border-line pr-1.5 pl-2 font-medium text-ink [letter-spacing:0.1em] hover:border-panel-edge disabled:opacity-40"
           trigger={() => (
             <>
@@ -1445,7 +1194,20 @@ function Chat({
             dropping ? "border-accent bg-accent-wash" : "border-line bg-ground",
           )}
         >
-          <DropHint active={dropping} />
+          <DropHint active={dropping} label="Drop the photo, scan, STEP file or logo here" />
+          {queued.length > 0 && (
+            <ol className="flex flex-col gap-1.5 border-b border-line pb-2" aria-label="queued messages">
+              {queued.map((entry, at) => (
+                <QueuedRow
+                  key={entry.id}
+                  entry={entry}
+                  label={at === 0 ? "next" : "queued"}
+                  onEdit={() => void editQueued(entry.id)}
+                  onRemove={() => void invoke("turn_unqueue", { projectId, id: entry.id }).catch(() => {})}
+                />
+              ))}
+            </ol>
+          )}
           {attachments.length + spots.length > 0 && (
             <div className="flex flex-wrap items-start gap-1.5">
               {spots.map((spot) => (
@@ -1500,17 +1262,14 @@ function Chat({
                 priming
                   ? ""
                   : busy
-                    ? `${label} is working…`
-                    : starting
-                      ? restoringRef.current
-                        ? "Restoring conversation…"
-                        : `Starting ${label}…`
-                      : isNew
-                        ? "Describe the new part…"
-                        : `Describe or change ${spoken}…`
+                    ? `${label} is working. Anything you send now goes next.`
+                    : newPart
+                      ? `Describe the new part for ${subject}…`
+                      : wholeProject && onStage
+                        ? `Change ${parts?.find((p) => p.name === onStage)?.title ?? titleCase(onStage)}, or anything in ${subject}…`
+                        : `Describe or change ${subject}…`
               }
               rows={2}
-              disabled={starting}
               onInput={typed}
               onKeyDown={keydown}
               onPaste={paste}
@@ -1525,18 +1284,24 @@ function Chat({
             <div className="flex min-w-0 items-center gap-0.5">
               <IconButton
                 icon="plus"
-                label="attach photos or files"
+                label="attach photos, scans, logos or files"
                 className="size-6.5"
-                disabled={starting}
                 onClick={attach}
               />
             </div>
             {busy ? (
-              <Button variant="accent" onClick={cancel}>
-                stop
-              </Button>
+              <div className="flex items-center gap-1.5">
+                {(!empty || spots.length > 0 || attachments.length > 0) && (
+                  <Button type="submit" variant="ink" trailingIcon="arrow-up">
+                    queue
+                  </Button>
+                )}
+                <Button variant="accent" onClick={cancel}>
+                  {phase === "stopping" ? "stopping" : "stop"}
+                </Button>
+              </div>
             ) : (
-              <Button type="submit" variant="ink" trailingIcon="arrow-up" disabled={starting}>
+              <Button type="submit" variant="ink" trailingIcon="arrow-up">
                 send
               </Button>
             )}
@@ -1547,24 +1312,20 @@ function Chat({
       <div ref={scrollRef} className="flex flex-col gap-4 px-4 pt-3.5 pb-3">
         {!said && !busy && (
           <p className="text-chat text-muted">
-            {isNew
-              ? `Describe the new part for ${spoken}, and ${label} will model it here. It can use the sizes the other parts in ${spoken} share.`
-              : aboutProject
-              ? `This conversation covers every part in ${spoken}. Ask ${label} for a new part, or for a change they should all share.`
-              : `You're chatting with ${spoken}. Describe it or ask for changes, and ${label} will model it in the viewer.`}
+            {wholeProject
+              ? `This conversation covers every part in ${subject}. Ask ${label} for a new part, or for a change they should all share.`
+              : `You're chatting with ${subject}. Describe it or ask for changes, and ${label} will model it in the viewer.`}
           </p>
         )}
         {/* Nothing said yet and the agent is known to be signed out: ask before the first message bounces. */}
-        {!said && !starting && authNeeded === "none" && signedOut && (
+        {!said && !busy && !restoring && !trouble && signedOut && (
           <div className="flex flex-col items-start gap-2 rounded-[6px] bg-raised p-3">
             <p className="text-chat text-muted">
-              {isClaude ? CLAUDE_SIGN_IN : `Sign in to ${label} to start.`}
+              Sign in to {label} to start.
             </p>
-            {!isClaude && (
-              <Button variant="accent" disabled={signingIn} onClick={signIn}>
-                {signingIn ? "signing in…" : "sign in"}
-              </Button>
-            )}
+            <Button variant="accent" disabled={signingIn} onClick={signIn}>
+              {signingIn ? "signing in…" : "sign in"}
+            </Button>
           </div>
         )}
         {flow.map((entry, at) => (
@@ -1573,26 +1334,33 @@ function Chat({
             {cardsAfter(at)}
           </Fragment>
         ))}
-        {starting && (
+        {current && (
+          <Turn who="You" n={nextTurn()} text={current.text}>
+            <Said text={current.text} />
+            {current.files.length > 0 && <Attached names={current.files.map(basename)} />}
+          </Turn>
+        )}
+        {(restoring || phase === "starting") && (
           <p className="mono-caption text-muted">
-            {restoringRef.current ? "restoring conversation…" : `starting ${label}…`}
+            {restoring ? "restoring conversation…" : `starting ${label}…`}
           </p>
         )}
         {/* A first build can run ten minutes or more; a silent transcript
             reads as a hang, so the turn keeps a heartbeat on screen. Hidden
             while a dialog is up, since then it is the user's move. */}
-        {busy && !starting && permissions.length === 0 && (
+        {busy && phase !== "starting" && permissions.length === 0 && (
           <p className="mono-caption flex items-center gap-2 text-muted">
             <span
               className="size-1.5 shrink-0 animate-pulse rounded-full bg-accent"
               aria-hidden="true"
             />
-            {label} is {activity(items, Math.max(0, clock - quietSince.current))}…
+            {label} is {activity(items, Math.max(0, clock - quietSince))}…
           </p>
         )}
-        {authNeeded !== "none" && (
+        {[troubleNote, note].map((text) => text && <p key={text} className="text-chat text-muted">{text}</p>)}
+        {signInNeeded && (
           <div className="flex flex-col items-start gap-2 rounded-[6px] bg-raised p-3">
-            <p className="text-chat text-muted">{label} isn't signed in on this Mac.</p>
+            <p className="text-chat text-muted">{label} isn't signed in on this {computer}.</p>
             <Button variant="accent" disabled={signingIn} onClick={signIn}>
               {signingIn ? "signing in…" : "sign in"}
             </Button>
@@ -1613,6 +1381,7 @@ function Chat({
             if (permission) answerPermission(permission, optionId);
           }}
         />
+        <SizeCard asks={sizes} onAnswer={answerSize} onPhoto={photoOfSize} wait={busy ? `You can answer when ${label} is done.` : null} />
         {/* The pill rides the end of the transcript, so a reply that lands while
             the user is reading further up is an offer rather than a jump. */}
         <div className="sticky bottom-2 z-10 h-0">

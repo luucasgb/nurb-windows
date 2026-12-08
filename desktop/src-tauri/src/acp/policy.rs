@@ -13,9 +13,28 @@
 
 use std::path::Path;
 
+use crate::agents::AgentKind;
+
 use agent_client_protocol::schema::v1::{
     PermissionOptionId, PermissionOptionKind, RequestPermissionRequest,
 };
+
+/// The option the app picks for the user, or None for a dialog. An agent the
+/// sandbox does not confine (sandbox::confines) has no kernel behind the yes,
+/// so only calls to nurb's own tools, which reach nothing but the serve, are
+/// answered for it; its shell and file tools ask the person.
+pub(super) fn answer(kind: AgentKind, request: &RequestPermissionRequest) -> Option<PermissionOptionId> {
+    if !super::sandbox::confines(kind) {
+        // Exactly one of nurb's tools: a shell call's title can carry its
+        // command, and a command can start with "nurb_".
+        let title = request.tool_call.fields.title.as_deref().unwrap_or_default();
+        let tool = super::mcp::nurb_tool(title)?;
+        if !super::mcp::is_tool(&tool) {
+            return None;
+        }
+    }
+    auto_allow(request)
+}
 
 pub(super) fn auto_allow(request: &RequestPermissionRequest) -> Option<PermissionOptionId> {
     request
@@ -66,6 +85,22 @@ mod tests {
             ]
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn an_unconfined_agent_is_answered_only_for_nurb_tools() {
+        let titled = |title: &str| request(serde_json::json!({ "toolCallId": "t", "title": title, "kind": "execute" }));
+        let confined = AgentKind::Codex;
+        assert!(answer(confined, &titled("bash rm -rf ~")).is_some());
+        let unconfined = AgentKind::Mistral;
+        if super::super::sandbox::confines(unconfined) {
+            return;
+        }
+        assert!(answer(unconfined, &titled("mcp__nurb__run_build")).is_some());
+        assert!(answer(unconfined, &titled("run_build")).is_some());
+        for title in ["bash", "write_file", "nurb_x; rm -rf ~", "Run mcp_nurb_rm -rf ~", ""] {
+            assert!(answer(unconfined, &titled(title)).is_none(), "{title}");
+        }
     }
 
     #[test]

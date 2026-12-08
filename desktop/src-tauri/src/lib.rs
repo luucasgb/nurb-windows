@@ -1,23 +1,31 @@
 mod acp;
 mod agents;
+mod background;
 mod claude;
 mod crash;
 mod env;
+mod files;
 mod naming;
+mod phone;
+mod platform;
 mod prefs;
 mod provision;
 mod sessions;
 mod supervisor;
+mod turns;
 mod v1;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use supervisor::{ServeInfo, Supervisor};
+use tauri::webview::PageLoadEvent;
 use tauri::{AppHandle, Manager, RunEvent, State};
 
 /// The app data directory, after the debug-only override. Commands that own
 /// a directory on disk read it from here rather than resolving it again.
-struct AppData(PathBuf);
+struct AppData(pub(crate) PathBuf);
 
 /// Share links (`nurb://open/<id>`) macOS handed the app, until the page takes them.
 /// A link that launches the app arrives before the page or the engine is up, so it
@@ -39,9 +47,37 @@ fn opened_links(app: &AppHandle, links: Vec<String>) {
     app.state::<OpenedLinks>().0.lock().unwrap().extend(links);
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
+    }
+    background::show(app);
+    let _ = app.emit("open-links", ());
+}
+
+/// Windows creates the main window hidden (tauri.windows.conf.json). Created
+/// visible, it sat blank at the system's default spot while WebView2 started,
+/// then jumped to where the window-state plugin put it last time. Hidden, it is
+/// placed and sized first and shown once, when its page has loaded. macOS
+/// creates it visible, so setup disarms this there.
+struct Reveal(AtomicBool);
+
+impl Default for Reveal {
+    fn default() -> Self {
+        Self(AtomicBool::new(true))
+    }
+}
+
+/// How long a hidden window waits for its page before it is shown anyway: a
+/// page that never finishes loading must not leave the app running with no
+/// window at all.
+const REVEAL_DEADLINE: Duration = Duration::from_secs(5);
+
+fn reveal(app: &AppHandle) {
+    if !app.state::<Reveal>().0.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
         let _ = window.set_focus();
     }
-    let _ = app.emit("open-links", ());
 }
 
 /// The serve every project in this window talks to. Blocking, because a cold
@@ -79,6 +115,10 @@ fn log_tail(text: &str, keep: usize) -> &str {
 /// yet, so they need somewhere of their own to run.
 #[tauri::command]
 fn project_dir(data: State<AppData>, project_id: String) -> Result<String, String> {
+    Ok(project_path(&data.0, &project_id)?.to_string_lossy().into_owned())
+}
+
+pub(crate) fn project_path(data: &std::path::Path, project_id: &str) -> Result<PathBuf, String> {
     // The id becomes a path segment, so anything that could climb out of the
     // projects folder is refused rather than sanitized.
     if project_id.is_empty()
@@ -88,53 +128,15 @@ fn project_dir(data: State<AppData>, project_id: String) -> Result<String, Strin
     {
         return Err("project ids are letters, digits, dashes and underscores".into());
     }
-    let dir = data.0.join("projects").join(&project_id);
+    let dir = data.join("projects").join(project_id);
     std::fs::create_dir_all(&dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
-    Ok(dir.to_string_lossy().into_owned())
+    Ok(dir)
 }
 
 /// The folders nurb 0.x listed, handed over once for the page to import.
 #[tauri::command]
 fn take_v1_folders(data: State<AppData>) -> Vec<String> {
     v1::take_folders(&data.0)
-}
-
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SavedChat {
-    session_id: String,
-    agent: String,
-}
-
-#[tauri::command]
-fn saved_chat(
-    sessions: State<sessions::SessionStore>,
-    project_id: String,
-    part: String,
-) -> Option<SavedChat> {
-    sessions
-        .saved_chat(&project_id, &part)
-        .map(|(session_id, agent)| SavedChat { session_id, agent })
-}
-
-#[tauri::command]
-fn rename_part_chat(
-    sessions: State<sessions::SessionStore>,
-    project_id: String,
-    was: String,
-    name: String,
-) {
-    sessions.rename_part(&project_id, &was, &name);
-}
-
-#[tauri::command]
-fn select_part_chat(
-    sessions: State<sessions::SessionStore>,
-    project_id: String,
-    part: String,
-    session_id: Option<String>,
-) {
-    sessions.select_part_chat(&project_id, &part, session_id);
 }
 
 /// A pasted image has no path for the attachment list, so it lands in a
@@ -161,7 +163,7 @@ fn save_pasted_image(request: tauri::ipc::Request) -> Result<String, String> {
 
 pub(crate) const PASTED_IMAGE: &str = "pasted-image";
 
-fn write_pasted_image(mime: Option<&str>, bytes: &[u8]) -> Result<PathBuf, String> {
+pub(crate) fn write_pasted_image(mime: Option<&str>, bytes: &[u8]) -> Result<PathBuf, String> {
     // Keep the real type: the attachment path converts or links by extension,
     // and renaming TIFF or HEIC bytes to PNG makes an invalid embedded image.
     let extension = match mime {
@@ -201,7 +203,11 @@ fn write_pasted_image(mime: Option<&str>, bytes: &[u8]) -> Result<PathBuf, Strin
 fn test_hook(app: AppHandle) {
     use std::io::Read;
     std::thread::spawn(move || {
-        let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", 7399)) else {
+        // NURB_TEST_HOOK_PORT lets a second debug app, from another worktree, take
+        // its own port instead of silently losing 7399 to the first.
+        let port = std::env::var("NURB_TEST_HOOK_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(7399u16);
+        let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", port)) else {
+            eprintln!("test hook: 127.0.0.1:{port} is taken, so this app has no hook; set NURB_TEST_HOOK_PORT");
             return;
         };
         for stream in listener.incoming().flatten() {
@@ -244,10 +250,27 @@ fn test_hook(app: AppHandle) {
                         Some(window) => window.eval(&wrapped).map_err(Into::into),
                         None => Ok(()),
                     }
+                } else if let Some(size) = text.strip_prefix("size:") {
+                    // "size:1440x900" sets the window's logical size, for screenshots
+                    // at the site's frame without touching the saved window state.
+                    use tauri::Manager;
+                    match (size.split_once('x'), app.get_webview_window("main")) {
+                        (Some((w, h)), Some(window)) => match (w.parse::<f64>(), h.parse::<f64>()) {
+                            (Ok(w), Ok(h)) => window.set_size(tauri::LogicalSize::new(w, h)).map_err(Into::into),
+                            _ => Ok(()),
+                        },
+                        _ => Ok(()),
+                    }
                 } else if let Some(assignment) = text.strip_prefix("param:") {
                     // "param:<name>=<value>" moves a slider through the range
                     // input's own events, the same path a drag takes.
                     app.emit("test-param", assignment.to_string())
+                } else if text == "close:" {
+                    // The window's own close button, which nothing else can press unseen.
+                    app.get_webview_window("main").map_or(Ok(()), |window| window.close())
+                } else if text == "show:" {
+                    background::show(&app);
+                    Ok(())
                 } else if text == "send:" {
                     app.emit("test-send", ())
                 } else {
@@ -268,11 +291,22 @@ fn test_hook(app: AppHandle) {
 /// where a person finds them. Each one is forwarded to the webview, which owns
 /// the screens, as `menu:<action>`.
 fn install_menu(app: &AppHandle) -> tauri::Result<()> {
-    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, HELP_SUBMENU_ID};
+    use tauri::menu::{Menu, MenuItem, MenuItemKind, PredefinedMenuItem, HELP_SUBMENU_ID};
     let menu = Menu::default(app)?;
     let item = |id: &str, text: &str, key: &str| MenuItem::with_id(app, id, text, true, Some(key));
     let submenus: Vec<_> = menu.items()?.iter().filter_map(|i| i.as_submenu().cloned()).collect();
     let named = |name: &str| submenus.iter().find(|s| s.text().is_ok_and(|t| t == name)).cloned();
+    // ⌘W closes the tab, the way it does in a browser, so the stock Close Window
+    // items give up the key; the window keeps ⌘⇧W.
+    for submenu in &submenus {
+        for entry in submenu.items()? {
+            if let MenuItemKind::Predefined(predefined) = &entry {
+                if predefined.text().is_ok_and(|t| t == "Close Window") {
+                    submenu.remove(predefined)?;
+                }
+            }
+        }
+    }
     if let Some(appmenu) = submenus.first() {
         appmenu.insert_items(
             &[
@@ -289,6 +323,9 @@ fn install_menu(app: &AppHandle) -> tauri::Result<()> {
                 &item("shortcut:new-part", "New Part", "CmdOrCtrl+N")?,
                 &item("shortcut:import-folder", "Import Folder…", "CmdOrCtrl+O")?,
                 &PredefinedMenuItem::separator(app)?,
+                &item("shortcut:close-tab", "Close Tab", "CmdOrCtrl+W")?,
+                &item("app:close-window", "Close Window", "CmdOrCtrl+Shift+W")?,
+                &PredefinedMenuItem::separator(app)?,
             ],
             0,
         )?;
@@ -303,12 +340,29 @@ fn install_menu(app: &AppHandle) -> tauri::Result<()> {
         view.insert_items(
             &[
                 &item("shortcut:library", "Back to Library", "CmdOrCtrl+[")?,
+                &item("shortcut:previous-tab", "Show Previous Tab", "CmdOrCtrl+Shift+[")?,
+                &item("shortcut:next-tab", "Show Next Tab", "CmdOrCtrl+Shift+]")?,
                 &PredefinedMenuItem::separator(app)?,
             ],
             0,
         )?;
     }
     if let Some(help) = menu.get(HELP_SUBMENU_ID).and_then(|i| i.as_submenu().cloned()) {
+        // Windows' default Help menu carries a predefined About, which is a
+        // system message box with its own chime. The app's About is the
+        // Settings section the page already draws, so the item opens that.
+        #[cfg(windows)]
+        {
+            for item in help.items()? {
+                if item.as_predefined_menuitem().is_some() {
+                    help.remove(&item)?;
+                }
+            }
+            help.append_items(&[
+                &MenuItem::with_id(app, "shortcut:about", "About nurb", true, None::<&str>)?,
+                &PredefinedMenuItem::separator(app)?,
+            ])?;
+        }
         help.append_items(&[
             &MenuItem::with_id(app, "help:github", "nurb on GitHub", true, None::<&str>)?,
             &MenuItem::with_id(app, "help:issue", "Report an Issue", true, None::<&str>)?,
@@ -328,6 +382,12 @@ fn install_menu(app: &AppHandle) -> tauri::Result<()> {
                 let _ = app.emit("menu:check-updates", ());
                 return;
             }
+            "app:close-window" => {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.close();
+                }
+                return;
+            }
             "help:github" => "https://github.com/Shpigford/nurb",
             "help:issue" => "https://github.com/Shpigford/nurb/issues/new/choose",
             _ => return,
@@ -335,6 +395,39 @@ fn install_menu(app: &AppHandle) -> tauri::Result<()> {
         let _ = app.opener().open_url(url, None::<&str>);
     });
     Ok(())
+}
+
+/// On Windows nurb.exe is also the agent sandbox's launcher (the part
+/// sandbox-exec plays on macOS): Some(exit code) when this process was started
+/// as that, before any of the app loads.
+#[cfg(windows)]
+pub fn sandbox_exec() -> Option<i32> {
+    acp::sandbox::exec_from_args()
+}
+
+/// Size, position and maximized only: restoring visibility or decorations
+/// would fight the overlay title bar, and on Windows would show the window
+/// before its page loads, which is what `Reveal` waits for.
+fn window_state_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
+    let builder = tauri_plugin_window_state::Builder::new().with_state_flags(
+        tauri_plugin_window_state::StateFlags::SIZE
+            | tauri_plugin_window_state::StateFlags::POSITION
+            | tauri_plugin_window_state::StateFlags::MAXIMIZED,
+    );
+    // A scratch data dir keeps its own window position too, so a test run
+    // neither moves the developer's nurb window nor is moved by it. Never
+    // compiled into release builds.
+    #[cfg(debug_assertions)]
+    let builder = match std::env::var_os("NURB_DESKTOP_DATA") {
+        Some(dir) => builder.with_filename(
+            PathBuf::from(dir)
+                .join(".window-state.json")
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        None => builder,
+    };
+    builder.build()
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -346,18 +439,15 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_fs::init())
-        // Size, position and maximized only: restoring visibility or
-        // decorations would fight the overlay title bar and the hidden-window
-        // startup path.
-        .plugin(
-            tauri_plugin_window_state::Builder::new()
-                .with_state_flags(
-                    tauri_plugin_window_state::StateFlags::SIZE
-                        | tauri_plugin_window_state::StateFlags::POSITION
-                        | tauri_plugin_window_state::StateFlags::MAXIMIZED,
-                )
-                .build(),
-        )
+        .plugin(window_state_plugin())
+        // Managed before the window exists, so a page that finishes loading
+        // before setup runs still finds it armed.
+        .manage(Reveal::default())
+        .on_page_load(|webview, payload| {
+            if webview.label() == "main" && payload.event() == PageLoadEvent::Finished {
+                reveal(webview.app_handle());
+            }
+        })
         .manage(acp::Chats::new())
         .manage(claude::Drivers::new())
         .manage(agents::Logins::new())
@@ -369,6 +459,12 @@ pub fn run() {
             std::thread::spawn(|| {
                 env::user_path();
             });
+            // Windows splits app data into Roaming and Local; a ~1 GB Python
+            // and Node environment belongs in Local, never in a profile that
+            // syncs between machines. On macOS both are Application Support.
+            #[cfg(windows)]
+            let dir = app.path().app_local_data_dir()?;
+            #[cfg(not(windows))]
             let dir = app.path().app_data_dir()?;
             // Debug-only override so tests can point the whole app (sessions,
             // projects, provisioned env, the serve's home) at a scratch
@@ -389,11 +485,37 @@ pub fn run() {
             app.manage(launcher);
             app.manage(sessions::SessionStore::load(&dir));
             app.manage(prefs::PrefStore::load(&dir));
-            app.manage(AppData(dir));
+            let files = files::Files::load(&dir);
+            files::grant(app.handle(), &files);
+            app.manage(files);
+            app.manage(AppData(dir.clone()));
+            app.manage(turns::Turns::new(std::sync::Arc::new(turns::AppHost(app.handle().clone()))));
+            // Two crates bring rustls a crypto provider each, and with two to pick from it
+            // panics on the first connection unless the app has chosen.
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+            app.manage(background::Background::default());
+            phone::start(app.handle(), &dir);
             install_menu(app.handle())?;
+            let hidden = app
+                .get_webview_window("main")
+                .is_some_and(|window| !window.is_visible().unwrap_or(true));
+            if hidden {
+                let app = app.handle().clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(REVEAL_DEADLINE);
+                    reveal(&app);
+                });
+            } else {
+                app.state::<Reveal>().0.store(false, Ordering::SeqCst);
+            }
             #[cfg(debug_assertions)]
             test_hook(app.handle().clone());
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                background::closing(window, api);
+            }
         })
         .invoke_handler(tauri::generate_handler![
             serve_info,
@@ -401,28 +523,43 @@ pub fn run() {
             project_dir,
             take_v1_folders,
             take_open_links,
-            select_part_chat,
-            rename_part_chat,
-            saved_chat,
             save_pasted_image,
             crash::crash_reports,
             crash::set_crash_reports,
             #[cfg(debug_assertions)]
             debug_log,
-            acp::start_chat,
             acp::list_sessions,
-            acp::send_prompt,
-            acp::check_attachments,
             acp::attachment_thumbnail,
-            acp::cancel_turn,
-            acp::respond_permission,
+            turns::turn_watch,
+            turns::turn_unwatch,
+            turns::turn_send,
+            turns::turn_stop,
+            turns::turn_unqueue,
+            turns::turn_reclaim,
+            turns::turn_fresh,
+            turns::turn_answer,
+            turns::turn_signed_in,
+            turns::turn_size,
+            turns::turn_list,
+            turns::turn_forget,
+            prefs::set_default_agent,
             acp::chat_config,
             acp::probe_chat_config,
             acp::set_chat_config,
-            acp::close_chat,
+            phone::phones_state,
+            phone::phones_offer,
+            phone::phones_withdraw,
+            phone::phones_remove,
             agents::agent_statuses,
             agents::agent_login,
-            naming::name_part,
+            agents::agent_logout,
+            files::storage_locations,
+            files::app_data_size,
+            files::export_folder,
+            files::choose_export_folder,
+            files::reset_export_folder,
+            files::show_location,
+            files::open_in_slicer,
             provision::provision_status,
             provision::parts_import_ok,
             provision::provision,
@@ -434,6 +571,10 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             if let RunEvent::Opened { urls } = &event {
                 opened_links(app, urls.iter().map(|url| url.to_string()).collect());
+            }
+            #[cfg(target_os = "macos")]
+            if let RunEvent::Reopen { .. } = &event {
+                background::show(app);
             }
             if let RunEvent::Exit = event {
                 app.state::<Supervisor>().shutdown();

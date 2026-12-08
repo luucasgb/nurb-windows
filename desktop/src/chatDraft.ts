@@ -10,9 +10,20 @@ export function restoreDraftFiles(failed: string[], draft: string[]): string[] {
 
 export type Draft = { text: string; files: string[] };
 
-// A column remounts when its agent changes and is dropped when a loose part is
-// left, and the composer's text lives in the DOM. Unsent work waits here,
-// keyed by chatKey, until that part's column mounts again.
+// Several unsent messages as one draft, in the order they were written: a
+// stopped turn's own message, then whatever was queued behind it.
+export function foldDrafts(drafts: Draft[]): Draft {
+  return drafts.reduceRight<Draft>(
+    (later, draft) => ({
+      text: restoreDraftText(draft.text, later.text),
+      files: restoreDraftFiles(draft.files, later.files),
+    }),
+    { text: "", files: [] },
+  );
+}
+
+// A column goes away when its project is left, and the composer's text lives in the
+// DOM. Unsent work waits here, by project, until that column mounts again.
 const stashed = new Map<string, Draft>();
 
 export function stashDraft(key: string, draft: Draft): void {
